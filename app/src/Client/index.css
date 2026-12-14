@@ -102,6 +102,12 @@
     -webkit-touch-callout: none;
     touch-action: manipulation;
   }
+  /* A shopping-list row also slides left to show its options, so the browser
+     keeps vertical scrolling and leaves sideways drags to the row. */
+  .swipe-row {
+    -webkit-touch-callout: none;
+    touch-action: pan-y;
+  }
   /* The recipe list's header stays put while the recipes scroll under it, so
      the tags stay in reach the whole way down. `main` has already padded the
      page down past the status bar; this cancels that padding and lays it out

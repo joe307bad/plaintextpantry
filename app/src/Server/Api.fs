@@ -3,6 +3,7 @@ module Server.Api
 open System
 open System.IO
 open Giraffe
+open Microsoft.Extensions.Logging
 open Thoth.Json.Core
 open Thoth.Json.System.Text.Json
 open Shared
@@ -91,6 +92,23 @@ let private pageview (config: Config) : HttpHandler =
                 return! RequestErrors.BAD_REQUEST "Unknown section" next ctx
         }
 
+/// What a tap on the app's Sync button saw when it didn't land as expected:
+/// the statuses PowerSync reported around it. Logged and nothing more - it is
+/// for reading after the fact, since an installed iPhone app has no console.
+/// Signed in only, and read a bounded mouthful at a time, so it can't be used
+/// to fill the log.
+let private syncReport : HttpHandler =
+    fun next ctx ->
+        task {
+            let user = (Auth.currentUser ctx).Value
+            let buffer = Array.zeroCreate<byte> 8192
+            let! read = ctx.Request.Body.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream = false)
+            let report = Text.Encoding.UTF8.GetString(buffer, 0, read)
+            let logger = ctx.GetLogger "Sync"
+            logger.LogWarning("Sync report from {User}:\n{Report}", user.Id, report)
+            return! Successful.NO_CONTENT next ctx
+        }
+
 /// Falls through (None) for anything it doesn't handle, so endpoint routing
 /// (the MCP endpoint) gets a turn.
 let handler (config: Config) : HttpHandler =
@@ -100,5 +118,6 @@ let handler (config: Config) : HttpHandler =
           GET >=> route Route.me >=> Auth.me
           GET >=> route Route.syncCredentials >=> Auth.requireUser >=> syncCredentials config
           POST >=> route Route.upload >=> Auth.requireUser >=> upload config
+          POST >=> route Route.syncReport >=> Auth.requireUser >=> syncReport
           POST >=> route Route.pageview >=> pageview config
           subRoute "/api" (RequestErrors.NOT_FOUND "Not found") ]

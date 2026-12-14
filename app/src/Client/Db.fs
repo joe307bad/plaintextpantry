@@ -193,6 +193,19 @@ module private Api =
         |> Promise.catch ignore
         |> ignore
 
+    /// What the Sync button saw, sent to the server log: an installed app on
+    /// a phone has no console anyone can read. Fire-and-forget, like a
+    /// pageview.
+    let reportSync (report: string) =
+        fetchUnsafe
+            Route.syncReport
+            [ Method HttpMethod.POST
+              requestHeaders [ ContentType "text/plain" ]
+              Body(BodyInit.Case3 report) ]
+        |> Promise.map ignore
+        |> Promise.catch ignore
+        |> ignore
+
     let uploadCrud (ops: CrudOp list) =
         fetch
             Route.upload
@@ -485,16 +498,39 @@ type SyncState =
       /// or a server that isn't answering - looks like from in here.
       /// Connection errors count as download errors, so an app that cannot get
       /// a stream up at all reports true too.
-      Failing: bool }
+      Failing: bool
+      /// The stream is up, and not part-way through bringing a checkpoint down.
+      Settled: bool }
 
-let noSync = { LastSyncedAt = None; Failing = false }
+let noSync = { LastSyncedAt = None; Failing = false; Settled = false }
+
+/// The last few statuses PowerSync reported, newest last, each with the
+/// moment it arrived: what a Sync tap that didn't land is reported with.
+let private statusLog = ResizeArray<string>()
+
+[<Emit("String($0)")>]
+let private describe (status: SyncStatus) : string = jsNative
+
+/// The recent statuses as lines, for `Api.reportSync`.
+let syncLog () = String.concat "\n" statusLog
+
+/// Sends a Sync tap's story to the server log (see `Api.reportSync`).
+let reportSync (report: string) = Api.reportSync report
 
 /// Live sync state. Called once straight away and then on every change.
 let watchSync (onChange: SyncState -> unit) =
     let report (status: SyncStatus) =
+        let line = $"{JS.Constructors.Date.now ()} {describe status}"
+        JS.console.info ("[sync]", line)
+        statusLog.Add line
+
+        if statusLog.Count > 40 then
+            statusLog.RemoveAt 0
+
         onChange
             { LastSyncedAt = status.lastSyncedAt |> Option.map (fun d -> d.getTime ())
-              Failing = status.downloadError.IsSome }
+              Failing = status.downloadError.IsSome
+              Settled = status.connected && not status.downloading && status.downloadError.IsNone }
 
     report db.currentStatus
     db.registerListener (createObj [ "statusChanged" ==> report ]) |> ignore
@@ -681,6 +717,18 @@ let setShoppingItemDone (id: string) (isDone: bool) =
 
 let updateShoppingItem (id: string) (name: string) (quantity: string) (unit: string) =
     db.execute ("UPDATE shopping_items SET name = ?, quantity = ?, unit = ? WHERE id = ?", [| name; quantity; unit; id |])
+
+/// Merges rows into one: the ones picked come off the list and the row the
+/// plan makes (see `planFreeItemAdd`) goes on in their place. Deleted rather
+/// than checked, so they don't linger in the ticked-off tail.
+let groupShoppingItems (ids: string list) (plan: ShoppingPlan) =
+    promise {
+        for id in ids do
+            let! _ = db.execute ("DELETE FROM shopping_items WHERE id = ?", [| id |])
+            ()
+
+        do! addToShoppingList plan
+    }
 
 /// Puts the list away; its items stay with it. The next add starts a new one.
 let archiveShoppingList (id: string) =

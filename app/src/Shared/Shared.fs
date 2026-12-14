@@ -264,6 +264,8 @@ module Usage =
 module Route =
     let syncCredentials = "/api/sync/credentials"
     let upload = "/api/sync/upload"
+    /// What a tap on Sync saw when it didn't land, for the server log.
+    let syncReport = "/api/sync/report"
     /// Browser navigations (not fetches): start the OIDC login / end the session.
     let login = "/api/auth/login"
     let logout = "/api/auth/logout"

@@ -165,6 +165,12 @@ type Model =
       /// The shopping-list row being edited in place (after a long press),
       /// and its text as typed so far.
       EditingItem: (string * string) option
+      /// The shopping-list row swiped left to show its options ("Group").
+      SwipedItem: string option
+      /// `Some` while rows are being picked to merge into one: the ones picked
+      /// so far, the name the merged row will have, and the name it started
+      /// from (the swiped row's), which a group must move away from.
+      Grouping: Grouping option
       /// The pantry the pages are showing: what the lists above were filtered
       /// by, and what everything written goes into. `None` only before the
       /// first sync has brought one down.
@@ -197,13 +203,24 @@ type Model =
       /// tap is still outstanding. `Some` is what spins the button; it is put
       /// down when a sync finishes after it, or when it has waited long enough
       /// that something is clearly wrong.
-      SyncRequestedAt: float option
+      SyncRequestedAt: SyncRequest option
       /// The mobile bottom-sheet menu, toggled by the logo button.
       MenuOpen: bool
       /// Set once a new version is installed and waiting; calling it reloads
       /// into it. Shown as a bar that stays until tapped.
       Update: (unit -> unit) option
       Toast: Toast option }
+
+/// Shopping-list rows being picked to become one: "Parmesan", "parmesan
+/// cheese" and "grated parmesan" from three recipes, made "Parmesan".
+/// A tap on Sync still waiting to land: when it was made, and what the last
+/// sync before it said, so a sync finishing after it can be told apart.
+and SyncRequest = { At: float; Before: float option }
+
+and Grouping =
+    { Selected: string list
+      Name: string
+      StartedFrom: string }
 
 type Msg =
     | SessionChecked of Shared.User option
@@ -252,6 +269,14 @@ type Msg =
     | EditItemChanged of string
     | SaveEditItem
     | CancelEditItem
+    /// `None` slides the swiped row back.
+    | SwipeItem of id: string option
+    /// From a swiped row's "Group": picks start with that row.
+    | StartGrouping of id: string
+    | ToggleGroupItem of id: string
+    | GroupNameChanged of string
+    | CancelGrouping
+    | ConfirmGrouping
     | ConfirmArchive of Archivable
     | CancelArchive
     | Archive of Archivable
@@ -430,6 +455,8 @@ let init () =
       PendingArchive = None
       PendingShoppingAdd = None
       EditingItem = None
+      SwipedItem = None
+      Grouping = None
       NewItem = ""
       // Which pantry this browser was last left on. Whether it is still one
       // to show is settled once the pantries themselves arrive.
@@ -655,6 +682,15 @@ let private formOf (recipe: Recipe) = { Title = recipe.title; Body = recipe.body
 
 let private currentList (model: Model) = List.tryHead model.ShoppingLists
 
+/// A group needs something picked and a name of its own: the name it started
+/// from is one of the rows being merged, so keeping it would be no grouping.
+let private canGroup (g: Grouping) =
+    let name = g.Name.Trim()
+
+    not g.Selected.IsEmpty
+    && name <> ""
+    && name.ToLowerInvariant() <> g.StartedFrom.Trim().ToLowerInvariant()
+
 let private currentMenu (model: Model) = List.tryHead model.Menus
 
 /// The current menu's entries with their recipes, in menu order. An entry
@@ -819,6 +855,8 @@ let private updateModel msg model =
             PantryNameEdit = None
             Scanning = false
             PendingMemberRemove = None
+            SwipedItem = None
+            Grouping = None
             MenuOpen = false },
         synced
     // Each query holds every pantry's rows; the model keeps those and shows
@@ -880,8 +918,15 @@ let private updateModel msg model =
         // is the one it asked for. "Nothing new" is a real answer and lands
         // here the same way, since `LastSyncedAt` moves on an empty checkpoint
         // too - so the button always stops, and always says something.
+        //
+        // "After it" is not simply `syncedAt >= At`: PowerSync keeps that
+        // time to the whole second, so a sync that lands in the same second
+        // as the tap reads as having finished before it - the new recipes
+        // arrive and the button times out anyway. A time that has moved on
+        // from the one before the tap is a sync since, whatever it says; one
+        // within the second of the tap counts too.
         match model.SyncRequestedAt, sync.LastSyncedAt with
-        | Some requestedAt, Some syncedAt when syncedAt >= requestedAt ->
+        | Some request, Some syncedAt when request.Before <> Some syncedAt || syncedAt >= request.At - 1000.0 ->
             toast "Up to date" { model with SyncRequestedAt = None }
         | _ -> model, Cmd.none
     // The button and "Try again" both mean "now", so this is `resync` rather
@@ -890,7 +935,7 @@ let private updateModel msg model =
     | Resync ->
         let requestedAt = JS.Constructors.Date.now ()
 
-        { model with SyncRequestedAt = Some requestedAt },
+        { model with SyncRequestedAt = Some { At = requestedAt; Before = model.Sync.LastSyncedAt } },
         Cmd.batch
             [ fireAndForget (Db.resync ())
               // Nothing comes back from a sync that cannot be made, so the
@@ -899,10 +944,24 @@ let private updateModel msg model =
               after syncTimeoutMs (SyncTimedOut requestedAt) ]
     | SyncTimedOut requestedAt ->
         // Only the tap this timer was set for; a later one has its own.
-        if model.SyncRequestedAt = Some requestedAt then
-            toast "Couldn't sync. Check your connection." { model with SyncRequestedAt = None }
-        else
-            model, Cmd.none
+        match model.SyncRequestedAt with
+        | Some request when request.At = requestedAt ->
+            // Either way the server hears what this tap saw, so a button that
+            // keeps getting it wrong can be read about rather than guessed at.
+            let report outcome =
+                Cmd.ofEffect (fun _ ->
+                    Db.reportSync
+                        $"{outcome} tap={request.At} before={request.Before} now={model.Sync.LastSyncedAt} ua={(string window?navigator?userAgent)}\n{Db.syncLog ()}")
+
+            // A stream that is up and quiet with no error has done what a sync
+            // does, even if PowerSync never moved its clock to say so.
+            if model.Sync.Settled then
+                let model, showToast = toast "Up to date" { model with SyncRequestedAt = None }
+                model, Cmd.batch [ showToast; report "settled-without-checkpoint" ]
+            else
+                let model, showToast = toast "Couldn't sync. Check your connection." { model with SyncRequestedAt = None }
+                model, Cmd.batch [ showToast; report "timed-out" ]
+        | _ -> model, Cmd.none
     // Which pantries there are, and who is in them, can change which pantry is
     // current - an approval coming through, a membership taken away - so both
     // settle everything.
@@ -1113,6 +1172,46 @@ let private updateModel msg model =
         | Some _ -> { model with EditingItem = None }, forgetTyping
         | None -> model, Cmd.none
     | CancelEditItem -> { model with EditingItem = None }, forgetTyping
+    | SwipeItem id -> { model with SwipedItem = id }, Cmd.none
+    | StartGrouping id ->
+        match model.ShoppingItems |> List.tryFind (fun i -> i.id = id) with
+        | Some item ->
+            { model with
+                SwipedItem = None
+                EditingItem = None
+                Grouping = Some { Selected = [ id ]; Name = item.name; StartedFrom = item.name } },
+            Cmd.none
+        | None -> { model with SwipedItem = None }, Cmd.none
+    | ToggleGroupItem id ->
+        match model.Grouping with
+        | Some g ->
+            let selected =
+                if List.contains id g.Selected then
+                    g.Selected |> List.filter ((<>) id)
+                else
+                    g.Selected @ [ id ]
+
+            { model with Grouping = Some { g with Selected = selected } }, Cmd.none
+        | None -> model, Cmd.none
+    | GroupNameChanged name ->
+        match model.Grouping with
+        | Some g -> { model with Grouping = Some { g with Name = name } }, Cmd.none
+        | None -> model, Cmd.none
+    | CancelGrouping -> { model with Grouping = None }, forgetTyping
+    | ConfirmGrouping ->
+        match model.Grouping, model.Pantry with
+        | Some g, Some pantry when canGroup g ->
+            // The picked rows come off first, so the merged row can't be
+            // topped up into one of the rows it is replacing.
+            let remaining = model.ShoppingItems |> List.filter (fun i -> not (List.contains i.id g.Selected))
+
+            let lists, items, plan =
+                Db.planFreeItemAdd pantry (userId model) model.ShoppingLists remaining g.Name
+
+            let model = { model with ShoppingLists = lists; ShoppingItems = items; Grouping = None }
+            let model, showToast = toast $"Grouped {g.Selected.Length} into \"{g.Name.Trim()}\"" model
+            model, Cmd.batch [ fireAndForget (Db.groupShoppingItems g.Selected plan); forgetTyping; showToast ]
+        | _ -> model, Cmd.none
     | ConfirmArchive what -> { model with PendingArchive = Some what }, Cmd.none
     | CancelArchive -> { model with PendingArchive = None }, Cmd.none
     // The model only holds live lists and menus, so dropping the current one
@@ -1124,6 +1223,8 @@ let private updateModel msg model =
                 ShoppingLists = model.ShoppingLists |> List.filter (fun l -> l.id <> list.id)
                 NewItem = ""
                 EditingItem = None
+                SwipedItem = None
+                Grouping = None
                 PendingArchive = None },
             fireAndForget (Db.archiveShoppingList list.id)
         | None -> { model with PendingArchive = None }, Cmd.none
@@ -2091,6 +2192,71 @@ module private Press =
         | Held -> LongPress
         | Idle -> NoPress
 
+/// Sliding a shopping-list row sideways, finger down. A drag that goes more
+/// across than down is a swipe: it takes over from `Press` (no tap, no long
+/// press) and moves the row under the finger; lifting past `openAt` leaves
+/// it open on its options, anything short of that puts it back. Mostly-
+/// vertical movement is left to the page, which is scrolling.
+module private Swipe =
+    /// How far an open row sits to the left: the width of its options.
+    let width = 88.0
+    let private openAt = 40.0
+    let private slop = 10.0
+
+    type private Drag =
+        { X: float
+          Y: float
+          /// Where the row sat when the finger went down: 0, or `-width` open.
+          Base: float
+          Row: obj
+          mutable Swiping: bool
+          mutable Offset: float }
+
+    let mutable private drag: Drag option = None
+
+    let start (e: Browser.Types.PointerEvent) (isOpen: bool) =
+        drag <-
+            Some
+                { X = e.clientX
+                  Y = e.clientY
+                  Base = (if isOpen then -width else 0.0)
+                  Row = e.currentTarget
+                  Swiping = false
+                  Offset = if isOpen then -width else 0.0 }
+
+    /// True once this press has become a swipe.
+    let move (e: Browser.Types.PointerEvent) =
+        match drag with
+        | Some d ->
+            let dx = e.clientX - d.X
+            let dy = e.clientY - d.Y
+
+            if not d.Swiping && abs dx > slop && abs dx > abs dy then
+                d.Swiping <- true
+
+            if d.Swiping then
+                // Only leftwards, and not much past the options.
+                d.Offset <- min 0.0 (max (-width * 1.3) (d.Base + dx))
+                d.Row?style?transition <- "none"
+                // `translate`, not `transform`: it is what the row's classes set.
+                d.Row?style?translate <- $"{d.Offset}px"
+
+            d.Swiping
+        | None -> false
+
+    /// `Some open` if the press was a swipe (and so is spent), `None` if it
+    /// wasn't. Hands the row back to its class, which says where it rests.
+    let finish () =
+        let ended = drag
+        drag <- None
+
+        match ended with
+        | Some d ->
+            d.Row?style?transition <- ""
+            d.Row?style?translate <- ""
+            if d.Swiping then Some(d.Offset < -openAt) else None
+        | None -> None
+
 let private detailTabs (current: DetailTab) dispatch =
     Html.div
         [ prop.className "flex shrink-0 gap-4 border-b border-gray-200"
@@ -2346,41 +2512,114 @@ let private createdAge (createdAt: string) =
 /// is where the item came from, "(Added by Joe, from Focaccia)", shown beside
 /// the text and left out of it: editing changes the item, never where it came
 /// from. On a phone it drops to a second line of its own instead.
-let private itemRow (id: string) (text: string) (note: string) (isDone: bool) (editing: string option) (onDone: bool -> unit) dispatch =
+/// How a shopping-list row is behaving: the usual (tap checks, long press
+/// edits, swipe left shows "Group"), or picking rows for a group, when a tap
+/// picks it instead and nothing else does anything.
+type private RowMode =
+    | Normal of swiped: bool
+    | Picking of picked: bool
+
+let private itemRow
+    (id: string)
+    (text: string)
+    (note: string)
+    (isDone: bool)
+    (editing: string option)
+    (mode: RowMode)
+    (onDone: bool -> unit)
+    dispatch
+    =
     let field = $"edit-{id}"
+
+    let swiped =
+        match mode with
+        | Normal swiped -> swiped
+        | Picking _ -> false
+
+    let picked =
+        match mode with
+        | Picking picked -> picked
+        | Normal _ -> false
 
     Html.li
         [ prop.key id
+          prop.className "relative overflow-hidden"
           prop.children
-              [ Html.div
-                    [ prop.className "press-row flex select-none items-center gap-2 py-1"
+              [ // Behind the row, uncovered as it slides left.
+                match mode with
+                | Normal _ ->
+                    Html.button
+                        [ prop.type' "button"
+                          // w-22 is `Swipe.width`.
+                          prop.className "absolute inset-y-0 right-0 flex w-22 items-center justify-center bg-gray-800 text-sm font-medium text-white"
+                          prop.tabIndex (if swiped then 0 else -1)
+                          prop.ariaHidden (not swiped)
+                          prop.text "Group"
+                          prop.onClick (fun _ -> dispatch (StartGrouping id)) ]
+                | Picking _ -> Html.none
+                Html.div
+                    [ prop.className (
+                          "swipe-row relative flex select-none items-center gap-2 py-1 transition-[translate] duration-200"
+                          + (if picked then " bg-gray-100" else " bg-white")
+                          // Where it rests; a drag moves it inline and hands back to this.
+                          + (if swiped then " -translate-x-22" else " translate-x-0")
+                      )
                       prop.onPointerDown (fun e ->
                           if editing.IsNone && e.button = 0 then
                               // Capture, so the rest of the press reaches this row
                               // even once the span under the finger has become the field.
                               e.currentTarget?setPointerCapture (e.pointerId)
-                              Press.start e (fun () -> dispatch (StartEditItem id)))
-                      prop.onPointerMove Press.move
-                      prop.onPointerCancel (fun _ -> Press.cancel ())
+
+                              match mode with
+                              | Normal swiped ->
+                                  Swipe.start e swiped
+                                  Press.start e (fun () -> dispatch (StartEditItem id))
+                              | Picking _ -> Press.start e ignore)
+                      prop.onPointerMove (fun e -> if Swipe.move e then Press.cancel () else Press.move e)
+                      prop.onPointerCancel (fun _ ->
+                          Swipe.finish () |> ignore
+                          Press.cancel ())
                       prop.onPointerUp (fun _ ->
-                          match Press.finish () with
-                          | Press.Tap -> onDone (not isDone)
-                          // The field is on screen by now. Focusing it here, inside
-                          // the pointer event, is what makes iOS raise the keyboard;
-                          // from the timer it would not.
-                          | Press.LongPress ->
-                              match document.getElementById field with
-                              | null -> ()
-                              | el -> el.focus ()
-                          | Press.NoPress -> ())
+                          match Swipe.finish () with
+                          | Some isOpen ->
+                              Press.cancel ()
+                              dispatch (SwipeItem(if isOpen then Some id else None))
+                          | None ->
+                              match mode, Press.finish () with
+                              | Picking _, (Press.Tap | Press.LongPress) -> if not isDone then dispatch (ToggleGroupItem id)
+                              | Picking _, Press.NoPress -> ()
+                              // A tap on an open row closes it rather than checking it.
+                              | Normal true, Press.Tap -> dispatch (SwipeItem None)
+                              | Normal _, Press.Tap -> onDone (not isDone)
+                              // The field is on screen by now. Focusing it here, inside
+                              // the pointer event, is what makes iOS raise the keyboard;
+                              // from the timer it would not.
+                              | Normal _, Press.LongPress ->
+                                  match document.getElementById field with
+                                  | null -> ()
+                                  | el -> el.focus ()
+                              | Normal _, Press.NoPress -> ())
                       // Android's long-press menu, and the right-click one on desktop.
                       prop.onContextMenu (fun e -> e.preventDefault ())
                       prop.children
                           [ Html.input
                                 [ prop.type' "checkbox"
                                   prop.className "pointer-events-none"
-                                  prop.isChecked isDone
-                                  prop.onChange (fun (isChecked: bool) -> onDone isChecked) ]
+                                  prop.isChecked (
+                                      match mode with
+                                      | Picking picked -> picked
+                                      | Normal _ -> isDone
+                                  )
+                                  // Only what is still to buy can be grouped.
+                                  prop.disabled (
+                                      match mode with
+                                      | Picking _ -> isDone
+                                      | Normal _ -> false
+                                  )
+                                  prop.onChange (fun (isChecked: bool) ->
+                                      match mode with
+                                      | Picking _ -> if not isDone then dispatch (ToggleGroupItem id)
+                                      | Normal _ -> onDone isChecked) ]
                             match editing with
                             | Some draft ->
                                 Html.form
@@ -2416,6 +2655,51 @@ let private itemRow (id: string) (text: string) (note: string) (isDone: bool) (e
                                                 ("text-sm " + (if isDone then "text-gray-300" else "text-gray-400"))
                                                 note ] ] ] ] ] ]
 
+/// The bar along the bottom while rows are being picked for a group: the
+/// name the group will have, the button that makes it, and × to stop.
+let private groupingBar (g: Grouping) dispatch =
+    let ready = canGroup g
+
+    Html.form
+        [ prop.className "fixed inset-x-4 bottom-safe-4 z-[60] mx-auto flex max-w-md items-center gap-2 rounded-full bg-white py-1.5 pr-1.5 pl-2 shadow-lg shadow-black/15"
+          prop.onSubmit (fun e ->
+              e.preventDefault ()
+              if ready then dispatch ConfirmGrouping)
+          prop.children
+              [ Html.button
+                    [ prop.type' "button"
+                      prop.className "flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-lg text-gray-500 hover:bg-gray-100"
+                      prop.ariaLabel "Stop grouping"
+                      prop.text "×"
+                      prop.onClick (fun _ -> dispatch CancelGrouping) ]
+                Html.input
+                    [ prop.className "min-w-0 flex-1 bg-transparent py-1 outline-none"
+                      prop.type' "text"
+                      prop.ariaLabel "Group name"
+                      prop.placeholder "Group name"
+                      prop.autoComplete "off"
+                      prop.custom ("enterKeyHint", "done")
+                      prop.value g.Name
+                      prop.onChange (GroupNameChanged >> dispatch) ]
+                Html.button
+                    [ prop.type' "submit"
+                      prop.className (
+                          "shrink-0 rounded-full px-4 py-1.5 text-sm font-medium "
+                          + (if ready then "bg-gray-900 text-white" else "bg-gray-200 text-gray-400")
+                      )
+                      prop.disabled (not ready)
+                      prop.title (
+                          if g.Selected.IsEmpty then "Pick the items to group"
+                          elif ready then ""
+                          else "Give the group a new name"
+                      )
+                      prop.text (
+                          match g.Selected.Length with
+                          | 0
+                          | 1 -> "Group"
+                          | n -> $"Group {n}"
+                      ) ] ] ]
+
 let private shoppingListPage (model: Model) dispatch =
     let list = currentList model
 
@@ -2450,17 +2734,24 @@ let private shoppingListPage (model: Model) dispatch =
                   Shared.Note.from (Shared.ShoppingItem.sources recipeIngredients item.name) ])
             (item.``done`` <> 0)
             editing
+            (match model.Grouping with
+             | Some g -> Picking(List.contains item.id g.Selected)
+             | None -> Normal(model.SwipedItem = Some item.id))
             (fun isDone -> dispatch (SetShoppingItemDone(item.id, isDone)))
             dispatch
 
     Html.div
         [ match list with
           | Some list ->
-              // Bottom-left, on the same line as the menu button bottom-right;
-              // the same white pill, since it floats over the list.
-              Html.p
-                  [ prop.className "fixed bottom-safe-4 left-4 z-50 flex h-9 items-center rounded-full bg-white px-3 text-sm text-gray-500 shadow-lg shadow-black/15"
-                    prop.text (createdAge list.created_at) ]
+              match model.Grouping with
+              // Over the menu button too: × is the way out while it is up.
+              | Some g -> groupingBar g dispatch
+              | None ->
+                  // Bottom-left, on the same line as the menu button bottom-right;
+                  // the same white pill, since it floats over the list.
+                  Html.p
+                      [ prop.className "fixed bottom-safe-4 left-4 z-50 flex h-9 items-center rounded-full bg-white px-3 text-sm text-gray-500 shadow-lg shadow-black/15"
+                        prop.text (createdAge list.created_at) ]
               Html.div
                   [ // Phones: name left, button at the right edge. Desktop: both on the left.
                     prop.className "mb-3 flex items-center justify-between gap-3 lg:justify-start"
