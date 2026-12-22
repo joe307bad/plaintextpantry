@@ -137,8 +137,10 @@ type Model =
       RecipeTags: RecipeTag list
       /// The tag the recipe list is filtered by, if any.
       TagFilter: string option
-      /// The order the recipe list is in.
+      /// The order the recipe list is in, and whether it has been turned
+      /// round from that order's natural way (see `RecipeSort`).
       RecipeSort: RecipeSort
+      RecipeSortReversed: bool
       /// The blank "Add a tag" row on a recipe's Tags tab.
       NewTag: string
       /// The tag being renamed (after a long press), and its name as typed
@@ -215,8 +217,9 @@ type Model =
 
 /// Shopping-list rows being picked to become one: "Parmesan", "parmesan
 /// cheese" and "grated parmesan" from three recipes, made "Parmesan".
-/// The orders the recipe list can be put in: newest first (how it arrives),
-/// by title, or quickest to cook first.
+/// The orders the recipe list can be put in, each its natural way round
+/// first: newest first (how it arrives), title A-Z, or quickest to cook
+/// first. Tapping the one already picked turns it round.
 and RecipeSort =
     | RecentlyAdded
     | ByName
@@ -457,6 +460,7 @@ let init () =
       RecipeTags = []
       TagFilter = None
       RecipeSort = RecentlyAdded
+      RecipeSortReversed = false
       NewTag = ""
       EditingTag = None
       PendingTagDelete = None
@@ -772,16 +776,23 @@ let private shownRecipes (model: Model) =
 
             model.Recipes |> List.filter (fun r -> tagged.Contains r.id)
 
+    let turn list =
+        if model.RecipeSortReversed then List.rev list else list
+
     match model.RecipeSort with
     // Newest first is the order the query already hands them over in.
-    | RecentlyAdded -> recipes
-    | ByName -> recipes |> List.sortBy (fun r -> r.title.Trim().ToLowerInvariant())
+    | RecentlyAdded -> turn recipes
+    | ByName -> recipes |> List.sortBy (fun r -> r.title.Trim().ToLowerInvariant()) |> turn
     | ByCookTime ->
-        recipes
-        |> List.sortBy (fun r ->
-            match Cooklang.totalMinutes (Cooklang.parse r.body).Recipe with
-            | Some minutes -> 0, float minutes, r.title.ToLowerInvariant()
-            | None -> 1, 0.0, r.title.ToLowerInvariant())
+        // Turned round, the slowest come first, but the ones with no time
+        // stay at the end either way: they have nothing to be sorted by.
+        let timed, untimed =
+            recipes
+            |> List.map (fun r -> r, Cooklang.totalMinutes (Cooklang.parse r.body).Recipe)
+            |> List.partition (fun (_, minutes) -> minutes.IsSome)
+
+        (timed |> List.sortBy (fun (r, minutes) -> minutes, r.title.ToLowerInvariant()) |> List.map fst |> turn)
+        @ (untimed |> List.map fst |> List.sortBy (fun r -> r.title.ToLowerInvariant()))
 
 type private Quantity = Cooklang.Quantity
 
@@ -1059,7 +1070,11 @@ let private updateModel msg model =
             PendingTagDelete = None },
         fireAndForget (Db.deleteTag id)
     | FilterByTag tagId -> { model with TagFilter = tagId }, Cmd.none
-    | SortRecipes sort -> { model with RecipeSort = sort }, Cmd.none
+    | SortRecipes sort ->
+        if sort = model.RecipeSort then
+            { model with RecipeSortReversed = not model.RecipeSortReversed }, Cmd.none
+        else
+            { model with RecipeSort = sort; RecipeSortReversed = false }, Cmd.none
     | NewSideChanged(entryId, text) -> { model with NewSides = model.NewSides.Add(entryId, text) }, Cmd.none
     | AddSide entryId ->
         match model.NewSides.TryFind entryId, model.Pantry with
@@ -2072,9 +2087,9 @@ let private tagFilterBar (tags: Tag list) (recipes: Recipe list) (links: RecipeT
                             isActive
                             (FilterByTag(if isActive then None else Some tag.id)) ] ]
 
-/// "Sort: Recently added · Name · Cook time" - plain links, the current one
-/// in bold, over the list.
-let private sortLinks (current: RecipeSort) dispatch =
+/// "Sort: Recently added · Name ↑ · Cook time" - plain links, the current one
+/// in bold with an arrow for which way round it is. Tapping it again turns it.
+let private sortLinks (current: RecipeSort) (reversed: bool) dispatch =
     Html.div
         [ prop.className "mb-2 flex flex-wrap items-center gap-x-1 text-sm text-gray-500"
           prop.children
@@ -2092,7 +2107,14 @@ let private sortLinks (current: RecipeSort) dispatch =
                                   "text-gray-500 underline-offset-2 hover:underline"
                           )
                           prop.ariaPressed ((sort = current))
-                          prop.text label
+                          prop.text (
+                              if sort = current then
+                                  // Newest first is the one that starts high.
+                                  let descending = (sort = RecentlyAdded) <> reversed
+                                  label + (if descending then " ↓" else " ↑")
+                              else
+                                  label
+                          )
                           prop.onClick (fun _ -> dispatch (SortRecipes sort)) ] ] ]
 
 let private listPage (model: Model) (known: CooklangEditor.KnownNames) dispatch =
@@ -2111,7 +2133,7 @@ let private listPage (model: Model) (known: CooklangEditor.KnownNames) dispatch 
                             prop.onClick (fun _ -> dispatch OpenNewRecipe) ]
                       tagFilterBar model.Tags model.Recipes model.RecipeTags (activeTag model) dispatch ] ]
           if not model.Recipes.IsEmpty then
-              sortLinks model.RecipeSort dispatch
+              sortLinks model.RecipeSort model.RecipeSortReversed dispatch
           match shownRecipes model with
           | [] when not model.Recipes.IsEmpty -> Html.p "No recipes with that tag."
           | [] -> Html.p "No recipes yet."
