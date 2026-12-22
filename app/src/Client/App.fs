@@ -2019,32 +2019,58 @@ let private tagBadges (tags: Tag list) =
 /// On a phone this shares its line with the "New Recipe" button, so it takes
 /// the space left over and scrolls sideways through however many tags there
 /// are. At md it goes back to a line of its own and wraps.
-let private tagFilterBar (tags: Tag list) (selected: string option) dispatch =
+///
+/// Each chip carries how many recipes it would show: `recipes` is every
+/// recipe in the pantry and `links` which tags they carry.
+let private tagFilterBar (tags: Tag list) (recipes: Recipe list) (links: RecipeTag list) (selected: string option) dispatch =
     match tags with
     | [] -> Html.none
     | tags ->
+        let recipeIds = recipes |> List.map (fun r -> r.id) |> Set.ofList
+
+        // Distinct recipes, so a tag added twice to one recipe counts it once.
+        let counts =
+            links
+            |> List.filter (fun l -> recipeIds.Contains l.recipe_id)
+            |> List.distinctBy (fun l -> l.tag_id, l.recipe_id)
+            |> List.countBy (fun l -> l.tag_id)
+            |> Map.ofList
+
         // One border on both states, so the selected one doesn't change height.
-        let chip (label: string) (isActive: bool) (msg: Msg) =
+        let chip (label: string) (count: int) (isActive: bool) (msg: Msg) =
             Html.button
                 [ prop.type' "button"
                   prop.className (
-                      "shrink-0 border px-2 py-0.5 text-sm "
+                      "flex shrink-0 items-center gap-1.5 border px-2 py-0.5 text-sm "
                       + if isActive then
                             "border-brand bg-brand font-semibold text-white"
                         else
                             "border-gray-300 text-gray-700 hover:bg-gray-50"
                   )
-                  prop.text label
+                  prop.ariaLabel $"{label}, {count} recipes"
+                  prop.children
+                      [ Html.span label
+                        Html.span
+                            [ prop.className (
+                                  "min-w-5 rounded-full px-1.5 text-center text-xs font-medium tabular-nums "
+                                  + if isActive then "bg-white/25 text-white" else "bg-gray-100 text-gray-500"
+                              )
+                              prop.text (string count) ] ]
                   prop.onClick (fun _ -> dispatch msg) ]
 
         Html.div
             [ prop.className
                   "no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto lg:mb-3 lg:flex-wrap lg:overflow-visible"
               prop.children
-                  [ chip "All" selected.IsNone (FilterByTag None)
+                  [ chip "All" recipes.Length selected.IsNone (FilterByTag None)
                     for tag in Shared.Tag.sorted (fun (t: Tag) -> t.name) tags do
                         let isActive = (selected = Some tag.id)
-                        chip tag.name isActive (FilterByTag(if isActive then None else Some tag.id)) ] ]
+
+                        chip
+                            tag.name
+                            (counts |> Map.tryFind tag.id |> Option.defaultValue 0)
+                            isActive
+                            (FilterByTag(if isActive then None else Some tag.id)) ] ]
 
 /// "Sort: Recently added · Name · Cook time" - plain links, the current one
 /// in bold, over the list.
@@ -2083,7 +2109,7 @@ let private listPage (model: Model) (known: CooklangEditor.KnownNames) dispatch 
                                 "shrink-0 bg-brand px-3 py-1 font-semibold text-white hover:shadow-md hover:shadow-brand/30 lg:mb-3"
                             prop.text "New Recipe"
                             prop.onClick (fun _ -> dispatch OpenNewRecipe) ]
-                      tagFilterBar model.Tags (activeTag model) dispatch ] ]
+                      tagFilterBar model.Tags model.Recipes model.RecipeTags (activeTag model) dispatch ] ]
           if not model.Recipes.IsEmpty then
               sortLinks model.RecipeSort dispatch
           match shownRecipes model with
