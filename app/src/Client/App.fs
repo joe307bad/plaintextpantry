@@ -137,6 +137,8 @@ type Model =
       RecipeTags: RecipeTag list
       /// The tag the recipe list is filtered by, if any.
       TagFilter: string option
+      /// The order the recipe list is in.
+      RecipeSort: RecipeSort
       /// The blank "Add a tag" row on a recipe's Tags tab.
       NewTag: string
       /// The tag being renamed (after a long press), and its name as typed
@@ -213,6 +215,13 @@ type Model =
 
 /// Shopping-list rows being picked to become one: "Parmesan", "parmesan
 /// cheese" and "grated parmesan" from three recipes, made "Parmesan".
+/// The orders the recipe list can be put in: newest first (how it arrives),
+/// by title, or quickest to cook first.
+and RecipeSort =
+    | RecentlyAdded
+    | ByName
+    | ByCookTime
+
 /// A tap on Sync still waiting to land: when it was made, and what the last
 /// sync before it said, so a sync finishing after it can be told apart.
 and SyncRequest = { At: float; Before: float option }
@@ -258,6 +267,7 @@ type Msg =
     | DeleteTag of id: string
     /// `None` shows every recipe again.
     | FilterByTag of tagId: string option
+    | SortRecipes of RecipeSort
     | AddToShoppingList of recipeId: string
     /// Add even though every ingredient is already on the list.
     | AddToShoppingListAnyway of recipeId: string
@@ -446,6 +456,7 @@ let init () =
       Tags = []
       RecipeTags = []
       TagFilter = None
+      RecipeSort = RecentlyAdded
       NewTag = ""
       EditingTag = None
       PendingTagDelete = None
@@ -746,18 +757,31 @@ let private activeTag (model: Model) =
     model.TagFilter |> Option.filter (fun id -> model.Tags |> List.exists (fun t -> t.id = id))
 
 /// The recipes the list page shows: all of them, or the ones carrying the
-/// tag being filtered by.
+/// tag being filtered by, in the order picked above the list. A recipe that
+/// says nothing about how long it takes goes after every one that does.
 let private shownRecipes (model: Model) =
-    match activeTag model with
-    | None -> model.Recipes
-    | Some tagId ->
-        let tagged =
-            model.RecipeTags
-            |> List.filter (fun l -> l.tag_id = tagId)
-            |> List.map (fun l -> l.recipe_id)
-            |> Set.ofList
+    let recipes =
+        match activeTag model with
+        | None -> model.Recipes
+        | Some tagId ->
+            let tagged =
+                model.RecipeTags
+                |> List.filter (fun l -> l.tag_id = tagId)
+                |> List.map (fun l -> l.recipe_id)
+                |> Set.ofList
 
-        model.Recipes |> List.filter (fun r -> tagged.Contains r.id)
+            model.Recipes |> List.filter (fun r -> tagged.Contains r.id)
+
+    match model.RecipeSort with
+    // Newest first is the order the query already hands them over in.
+    | RecentlyAdded -> recipes
+    | ByName -> recipes |> List.sortBy (fun r -> r.title.Trim().ToLowerInvariant())
+    | ByCookTime ->
+        recipes
+        |> List.sortBy (fun r ->
+            match Cooklang.totalMinutes (Cooklang.parse r.body).Recipe with
+            | Some minutes -> 0, float minutes, r.title.ToLowerInvariant()
+            | None -> 1, 0.0, r.title.ToLowerInvariant())
 
 type private Quantity = Cooklang.Quantity
 
@@ -1035,6 +1059,7 @@ let private updateModel msg model =
             PendingTagDelete = None },
         fireAndForget (Db.deleteTag id)
     | FilterByTag tagId -> { model with TagFilter = tagId }, Cmd.none
+    | SortRecipes sort -> { model with RecipeSort = sort }, Cmd.none
     | NewSideChanged(entryId, text) -> { model with NewSides = model.NewSides.Add(entryId, text) }, Cmd.none
     | AddSide entryId ->
         match model.NewSides.TryFind entryId, model.Pantry with
@@ -2021,6 +2046,29 @@ let private tagFilterBar (tags: Tag list) (selected: string option) dispatch =
                         let isActive = (selected = Some tag.id)
                         chip tag.name isActive (FilterByTag(if isActive then None else Some tag.id)) ] ]
 
+/// "Sort: Recently added · Name · Cook time" - plain links, the current one
+/// in bold, over the list.
+let private sortLinks (current: RecipeSort) dispatch =
+    Html.div
+        [ prop.className "mb-2 flex flex-wrap items-center gap-x-1 text-sm text-gray-500"
+          prop.children
+              [ Html.span [ prop.className "mr-1"; prop.text "Sort:" ]
+                for i, (sort, label) in List.indexed [ RecentlyAdded, "Recently added"; ByName, "Name"; ByCookTime, "Cook time" ] do
+                    if i > 0 then
+                        Html.span [ prop.ariaHidden true; prop.text "·" ]
+
+                    Html.button
+                        [ prop.type' "button"
+                          prop.className (
+                              if sort = current then
+                                  "font-semibold text-gray-900"
+                              else
+                                  "text-gray-500 underline-offset-2 hover:underline"
+                          )
+                          prop.ariaPressed ((sort = current))
+                          prop.text label
+                          prop.onClick (fun _ -> dispatch (SortRecipes sort)) ] ] ]
+
 let private listPage (model: Model) (known: CooklangEditor.KnownNames) dispatch =
     Html.div
         [ // On a phone the button and the tags share one line, pinned to the top
@@ -2036,6 +2084,8 @@ let private listPage (model: Model) (known: CooklangEditor.KnownNames) dispatch 
                             prop.text "New Recipe"
                             prop.onClick (fun _ -> dispatch OpenNewRecipe) ]
                       tagFilterBar model.Tags (activeTag model) dispatch ] ]
+          if not model.Recipes.IsEmpty then
+              sortLinks model.RecipeSort dispatch
           match shownRecipes model with
           | [] when not model.Recipes.IsEmpty -> Html.p "No recipes with that tag."
           | [] -> Html.p "No recipes yet."
