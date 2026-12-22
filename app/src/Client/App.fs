@@ -277,6 +277,8 @@ type Msg =
     | GroupNameChanged of string
     | CancelGrouping
     | ConfirmGrouping
+    /// Puts a group's items back on the list and takes the group away.
+    | Ungroup of id: string
     | ConfirmArchive of Archivable
     | CancelArchive
     | Archive of Archivable
@@ -1201,17 +1203,33 @@ let private updateModel msg model =
     | ConfirmGrouping ->
         match model.Grouping, model.Pantry with
         | Some g, Some pantry when canGroup g ->
-            // The picked rows come off first, so the merged row can't be
-            // topped up into one of the rows it is replacing.
-            let remaining = model.ShoppingItems |> List.filter (fun i -> not (List.contains i.id g.Selected))
+            // The picked rows are marked as grouped before the group is
+            // planned, so it can't be topped up into one of the rows going
+            // under it; the mark becomes the group's id once it has one.
+            let pending = "grouping"
+
+            let marked =
+                model.ShoppingItems
+                |> List.map (fun i -> if List.contains i.id g.Selected then { i with group_id = pending } else i)
 
             let lists, items, plan =
-                Db.planFreeItemAdd pantry (userId model) model.ShoppingLists remaining g.Name
+                Db.planFreeItemAdd pantry (userId model) model.ShoppingLists marked g.Name
 
-            let model = { model with ShoppingLists = lists; ShoppingItems = items; Grouping = None }
-            let model, showToast = toast $"Grouped {g.Selected.Length} into \"{g.Name.Trim()}\"" model
-            model, Cmd.batch [ fireAndForget (Db.groupShoppingItems g.Selected plan); forgetTyping; showToast ]
+            match plan.Inserted with
+            | group :: _ ->
+                let items = items |> List.map (fun i -> if i.group_id = pending then { i with group_id = group.id } else i)
+                let model = { model with ShoppingLists = lists; ShoppingItems = items; Grouping = None }
+                let model, showToast = toast $"Grouped {g.Selected.Length} into \"{g.Name.Trim()}\"" model
+                model, Cmd.batch [ fireAndForget (Db.groupShoppingItems g.Selected group.id plan); forgetTyping; showToast ]
+            | [] -> { model with Grouping = None }, forgetTyping
         | _ -> model, Cmd.none
+    | Ungroup id ->
+        let items =
+            model.ShoppingItems
+            |> List.filter (fun i -> i.id <> id)
+            |> List.map (fun i -> if i.group_id = id then { i with group_id = "" } else i)
+
+        { model with ShoppingItems = items; SwipedItem = None }, fireAndForget (Db.ungroupShoppingItem id)
     | ConfirmArchive what -> { model with PendingArchive = Some what }, Cmd.none
     | CancelArchive -> { model with PendingArchive = None }, Cmd.none
     // The model only holds live lists and menus, so dropping the current one
@@ -2505,6 +2523,13 @@ let private newItemRow (text: string) dispatch =
 let private createdAge (createdAt: string) =
     "Created: " + Shared.Created.age DateTime.Now ((DateTime.Parse createdAt).ToLocalTime())
 
+/// How a shopping-list row is behaving: the usual (tap checks, long press
+/// edits, swipe left shows its option), or picking rows for a group, when a
+/// tap picks it instead and nothing else does anything.
+type private RowMode =
+    | Normal of swiped: bool
+    | Picking of picked: bool
+
 /// A shopping-list row: a tap anywhere on it (text or box) checks it, a
 /// long press turns the text into a field for editing it. The box is only
 /// drawn for the pointer - the row handles the gesture - but still takes
@@ -2512,13 +2537,10 @@ let private createdAge (createdAt: string) =
 /// is where the item came from, "(Added by Joe, from Focaccia)", shown beside
 /// the text and left out of it: editing changes the item, never where it came
 /// from. On a phone it drops to a second line of its own instead.
-/// How a shopping-list row is behaving: the usual (tap checks, long press
-/// edits, swipe left shows "Group"), or picking rows for a group, when a tap
-/// picks it instead and nothing else does anything.
-type private RowMode =
-    | Normal of swiped: bool
-    | Picking of picked: bool
-
+///
+/// `grouped` is what a group stands for: the items merged into it, each as
+/// its text and the recipes it came from, drawn as a small tree under it. A
+/// group swipes to "Ungroup" rather than "Group", and can't itself be picked.
 let private itemRow
     (id: string)
     (text: string)
@@ -2526,10 +2548,13 @@ let private itemRow
     (isDone: bool)
     (editing: string option)
     (mode: RowMode)
+    (grouped: (string * string) list)
     (onDone: bool -> unit)
     dispatch
     =
     let field = $"edit-{id}"
+    let isGroup = not grouped.IsEmpty
+    let pickable = not isDone && not isGroup
 
     let swiped =
         match mode with
@@ -2543,117 +2568,139 @@ let private itemRow
 
     Html.li
         [ prop.key id
-          prop.className "relative overflow-hidden"
           prop.children
-              [ // Behind the row, uncovered as it slides left.
-                match mode with
-                | Normal _ ->
-                    Html.button
-                        [ prop.type' "button"
-                          // w-22 is `Swipe.width`.
-                          prop.className "absolute inset-y-0 right-0 flex w-22 items-center justify-center bg-gray-800 text-sm font-medium text-white"
-                          prop.tabIndex (if swiped then 0 else -1)
-                          prop.ariaHidden (not swiped)
-                          prop.text "Group"
-                          prop.onClick (fun _ -> dispatch (StartGrouping id)) ]
-                | Picking _ -> Html.none
-                Html.div
-                    [ prop.className (
-                          "swipe-row relative flex select-none items-center gap-2 py-1 transition-[translate] duration-200"
-                          + (if picked then " bg-gray-100" else " bg-white")
-                          // Where it rests; a drag moves it inline and hands back to this.
-                          + (if swiped then " -translate-x-22" else " translate-x-0")
-                      )
-                      prop.onPointerDown (fun e ->
-                          if editing.IsNone && e.button = 0 then
-                              // Capture, so the rest of the press reaches this row
-                              // even once the span under the finger has become the field.
-                              e.currentTarget?setPointerCapture (e.pointerId)
+              [ Html.div
+                  [ prop.className "relative overflow-hidden"
+                    prop.children
+                      [ // Behind the row, uncovered as it slides left.
+                        match mode with
+                        | Normal _ ->
+                            Html.button
+                                [ prop.type' "button"
+                                  // w-22 is `Swipe.width`.
+                                  prop.className "absolute inset-y-0 right-0 flex w-22 items-center justify-center bg-gray-800 text-sm font-medium text-white"
+                                  prop.tabIndex (if swiped then 0 else -1)
+                                  prop.ariaHidden (not swiped)
+                                  prop.text (if isGroup then "Ungroup" else "Group")
+                                  prop.onClick (fun _ -> dispatch (if isGroup then Ungroup id else StartGrouping id)) ]
+                        | Picking _ -> Html.none
+                        Html.div
+                            [ prop.className (
+                                  "swipe-row relative flex select-none items-center gap-2 py-1 transition-[translate] duration-200"
+                                  + (if picked then " bg-gray-100" else " bg-white")
+                                  // Where it rests; a drag moves it inline and hands back to this.
+                                  + (if swiped then " -translate-x-22" else " translate-x-0")
+                              )
+                              prop.onPointerDown (fun e ->
+                                  if editing.IsNone && e.button = 0 then
+                                      // Capture, so the rest of the press reaches this row
+                                      // even once the span under the finger has become the field.
+                                      e.currentTarget?setPointerCapture (e.pointerId)
 
-                              match mode with
-                              | Normal swiped ->
-                                  Swipe.start e swiped
-                                  Press.start e (fun () -> dispatch (StartEditItem id))
-                              | Picking _ -> Press.start e ignore)
-                      prop.onPointerMove (fun e -> if Swipe.move e then Press.cancel () else Press.move e)
-                      prop.onPointerCancel (fun _ ->
-                          Swipe.finish () |> ignore
-                          Press.cancel ())
-                      prop.onPointerUp (fun _ ->
-                          match Swipe.finish () with
-                          | Some isOpen ->
-                              Press.cancel ()
-                              dispatch (SwipeItem(if isOpen then Some id else None))
-                          | None ->
-                              match mode, Press.finish () with
-                              | Picking _, (Press.Tap | Press.LongPress) -> if not isDone then dispatch (ToggleGroupItem id)
-                              | Picking _, Press.NoPress -> ()
-                              // A tap on an open row closes it rather than checking it.
-                              | Normal true, Press.Tap -> dispatch (SwipeItem None)
-                              | Normal _, Press.Tap -> onDone (not isDone)
-                              // The field is on screen by now. Focusing it here, inside
-                              // the pointer event, is what makes iOS raise the keyboard;
-                              // from the timer it would not.
-                              | Normal _, Press.LongPress ->
-                                  match document.getElementById field with
-                                  | null -> ()
-                                  | el -> el.focus ()
-                              | Normal _, Press.NoPress -> ())
-                      // Android's long-press menu, and the right-click one on desktop.
-                      prop.onContextMenu (fun e -> e.preventDefault ())
-                      prop.children
-                          [ Html.input
-                                [ prop.type' "checkbox"
-                                  prop.className "pointer-events-none"
-                                  prop.isChecked (
                                       match mode with
-                                      | Picking picked -> picked
-                                      | Normal _ -> isDone
-                                  )
-                                  // Only what is still to buy can be grouped.
-                                  prop.disabled (
-                                      match mode with
-                                      | Picking _ -> isDone
-                                      | Normal _ -> false
-                                  )
-                                  prop.onChange (fun (isChecked: bool) ->
-                                      match mode with
-                                      | Picking _ -> if not isDone then dispatch (ToggleGroupItem id)
-                                      | Normal _ -> onDone isChecked) ]
-                            match editing with
-                            | Some draft ->
-                                Html.form
-                                    [ prop.className "flex min-w-0 flex-1"
-                                      prop.onSubmit (fun e ->
-                                          e.preventDefault ()
-                                          dispatch SaveEditItem)
-                                      prop.children
-                                          [ Html.input
-                                                [ prop.id field
-                                                  prop.className "min-w-0 flex-1 select-text bg-transparent py-0.5 outline-none"
-                                                  prop.type' "text"
-                                                  prop.ariaLabel "Edit item"
-                                                  prop.autoComplete "off"
-                                                  prop.custom ("enterKeyHint", "done")
-                                                  prop.value draft
-                                                  prop.onChange (EditItemChanged >> dispatch)
-                                                  prop.onKeyDown (fun e -> if e.key = "Escape" then dispatch CancelEditItem)
-                                                  prop.onBlur (fun _ -> dispatch SaveEditItem) ] ] ]
-                            | None ->
-                                // Phones: who added it and the recipes it comes from
-                                // go under the item, indented a little, so a long
-                                // note doesn't push the item itself into wrapping.
-                                // Desktop has room for one line.
-                                Html.div
-                                    [ prop.className "flex min-w-0 flex-1 flex-col lg:flex-row lg:items-center lg:gap-2"
-                                      prop.children
-                                          [ Html.span
-                                                [ prop.className (if isDone then "text-gray-400 line-through" else "")
-                                                  prop.text text ]
+                                      | Normal swiped ->
+                                          Swipe.start e swiped
+                                          Press.start e (fun () -> dispatch (StartEditItem id))
+                                      | Picking _ -> Press.start e ignore)
+                              prop.onPointerMove (fun e -> if Swipe.move e then Press.cancel () else Press.move e)
+                              prop.onPointerCancel (fun _ ->
+                                  Swipe.finish () |> ignore
+                                  Press.cancel ())
+                              prop.onPointerUp (fun _ ->
+                                  match Swipe.finish () with
+                                  | Some isOpen ->
+                                      Press.cancel ()
+                                      dispatch (SwipeItem(if isOpen then Some id else None))
+                                  | None ->
+                                      match mode, Press.finish () with
+                                      | Picking _, (Press.Tap | Press.LongPress) -> if pickable then dispatch (ToggleGroupItem id)
+                                      | Picking _, Press.NoPress -> ()
+                                      // A tap on an open row closes it rather than checking it.
+                                      | Normal true, Press.Tap -> dispatch (SwipeItem None)
+                                      | Normal _, Press.Tap -> onDone (not isDone)
+                                      // The field is on screen by now. Focusing it here, inside
+                                      // the pointer event, is what makes iOS raise the keyboard;
+                                      // from the timer it would not.
+                                      | Normal _, Press.LongPress ->
+                                          match document.getElementById field with
+                                          | null -> ()
+                                          | el -> el.focus ()
+                                      | Normal _, Press.NoPress -> ())
+                              // Android's long-press menu, and the right-click one on desktop.
+                              prop.onContextMenu (fun e -> e.preventDefault ())
+                              prop.children
+                                  [ Html.input
+                                        [ prop.type' "checkbox"
+                                          prop.className "pointer-events-none"
+                                          prop.isChecked (
+                                              match mode with
+                                              | Picking picked -> picked
+                                              | Normal _ -> isDone
+                                          )
+                                          // Only what is still to buy can be grouped.
+                                          prop.disabled (
+                                              match mode with
+                                              | Picking _ -> not pickable
+                                              | Normal _ -> false
+                                          )
+                                          prop.onChange (fun (isChecked: bool) ->
+                                              match mode with
+                                              | Picking _ -> if pickable then dispatch (ToggleGroupItem id)
+                                              | Normal _ -> onDone isChecked) ]
+                                    match editing with
+                                    | Some draft ->
+                                        Html.form
+                                            [ prop.className "flex min-w-0 flex-1"
+                                              prop.onSubmit (fun e ->
+                                                  e.preventDefault ()
+                                                  dispatch SaveEditItem)
+                                              prop.children
+                                                  [ Html.input
+                                                        [ prop.id field
+                                                          prop.className "min-w-0 flex-1 select-text bg-transparent py-0.5 outline-none"
+                                                          prop.type' "text"
+                                                          prop.ariaLabel "Edit item"
+                                                          prop.autoComplete "off"
+                                                          prop.custom ("enterKeyHint", "done")
+                                                          prop.value draft
+                                                          prop.onChange (EditItemChanged >> dispatch)
+                                                          prop.onKeyDown (fun e -> if e.key = "Escape" then dispatch CancelEditItem)
+                                                          prop.onBlur (fun _ -> dispatch SaveEditItem) ] ] ]
+                                    | None ->
+                                        // Phones: who added it and the recipes it comes from
+                                        // go under the item, indented a little, so a long
+                                        // note doesn't push the item itself into wrapping.
+                                        // Desktop has room for one line.
+                                        Html.div
+                                            [ prop.className "flex min-w-0 flex-1 flex-col lg:flex-row lg:items-center lg:gap-2"
+                                              prop.children
+                                                  [ Html.span
+                                                        [ prop.className (if isDone then "text-gray-400 line-through" else "")
+                                                          prop.text text ]
 
-                                            noteSpan
-                                                ("text-sm " + (if isDone then "text-gray-300" else "text-gray-400"))
-                                                note ] ] ] ] ] ]
+                                                    noteSpan
+                                                        ("text-sm " + (if isDone then "text-gray-300" else "text-gray-400"))
+                                                        note ] ] ] ] ] ]
+                // What the group stands for, one line each, hung off a rule
+                // that drops from under the checkbox.
+                if isGroup then
+                    Html.ul
+                        [ prop.className "mb-1 ml-1.5 border-l-2 border-gray-200 pl-5"
+                          prop.children
+                              [ for childText, childNote in grouped ->
+                                    Html.li
+                                        [ prop.className (
+                                              "py-0.5 text-sm "
+                                              + (if isDone then "text-gray-300" else "text-gray-600")
+                                          )
+                                          prop.children
+                                              [ Html.span [ prop.text childText ]
+                                                if childNote <> "" then
+                                                    Html.span
+                                                        [ prop.className (
+                                                              "ml-1 " + (if isDone then "text-gray-300" else "text-gray-400")
+                                                          )
+                                                          prop.text childNote ] ] ] ] ] ] ]
 
 /// The bar along the bottom while rows are being picked for a group: the
 /// name the group will have, the button that makes it, and × to stop.
@@ -2710,6 +2757,14 @@ let private shoppingListPage (model: Model) dispatch =
 
     // Unchecked items, then the blank row, then the menu's sides, then what's
     // already checked: everything still to buy stays above the ticked-off tail.
+    // Items grouped into another are drawn under it rather than as items of
+    // their own. One whose group isn't here (not synced yet, or gone) stays
+    // an item, so nothing on the list can go missing.
+    let ids = items |> List.map (fun i -> i.id) |> Set.ofList
+    let underGroup (i: ShoppingItem) = i.group_id <> "" && ids.Contains i.group_id
+    let grouped, items = items |> List.partition underGroup
+    let groupOf = grouped |> List.groupBy (fun i -> i.group_id) |> Map.ofList
+
     let todo, ``done`` = items |> List.partition (fun i -> i.``done`` = 0)
 
     // Every recipe with the ingredients its Cooklang names, newest first: what
@@ -2737,6 +2792,12 @@ let private shoppingListPage (model: Model) dispatch =
             (match model.Grouping with
              | Some g -> Picking(List.contains item.id g.Selected)
              | None -> Normal(model.SwipedItem = Some item.id))
+            (groupOf
+             |> Map.tryFind item.id
+             |> Option.defaultValue []
+             |> List.map (fun child ->
+                 Shared.ShoppingItem.text child.quantity child.unit child.name,
+                 Shared.Note.text [ Shared.Note.from (Shared.ShoppingItem.sources recipeIngredients child.name) ]))
             (fun isDone -> dispatch (SetShoppingItemDone(item.id, isDone)))
             dispatch
 

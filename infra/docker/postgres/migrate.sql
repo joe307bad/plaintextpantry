@@ -152,3 +152,9 @@ BEGIN
         EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (pantry_id)', t || '_pantry_id', t);
     END LOOP;
 END $$;
+
+-- Grouped shopping items: rows merged by hand into one ("Parmesan") stay on
+-- the list under it, pointing at the row they were grouped into. NULL for a
+-- row that is on the list in its own right.
+ALTER TABLE shopping_items ADD COLUMN IF NOT EXISTS group_id uuid;
+CREATE INDEX IF NOT EXISTS shopping_items_group_id ON shopping_items (group_id);

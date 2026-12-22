@@ -38,7 +38,8 @@ let private tables =
             "quantity", "text"
             "unit", "text"
             "done", "integer"
-            "created_at", "timestamptz" ]
+            "created_at", "timestamptz"
+            "group_id", "uuid" ]
           "menus",
           [ "pantry_id", "uuid"; "name", "text"; "created_at", "timestamptz"; "archived_at", "timestamptz" ]
           "menu_recipes",
@@ -588,7 +589,7 @@ let listShoppingItems cs (userId: string) (listId: Guid) =
         readAll
             (command
                 conn
-                "SELECT id, list_id, name, quantity, unit, done, created_at FROM shopping_items WHERE user_id = @u AND list_id = @l ORDER BY done, created_at"
+                "SELECT id, list_id, name, quantity, unit, done, created_at FROM shopping_items WHERE user_id = @u AND list_id = @l AND group_id IS NULL ORDER BY done, created_at"
                 [ "u", userId; "l", listId ])
             itemOf)
 
@@ -631,6 +632,11 @@ let setShoppingItemDone cs (userId: string) (id: Guid) (isDone: bool) =
 let deleteShoppingItem cs (userId: string) (id: Guid) =
     withConn cs (fun conn ->
         task {
+            // A group takes the rows grouped under it along.
+            use children =
+                command conn "DELETE FROM shopping_items WHERE group_id = @id AND user_id = @u" [ "id", id; "u", userId ]
+
+            let! _ = children.ExecuteNonQueryAsync()
             use cmd = command conn "DELETE FROM shopping_items WHERE id = @id AND user_id = @u" [ "id", id; "u", userId ]
             let! n = cmd.ExecuteNonQueryAsync()
             return n = 1

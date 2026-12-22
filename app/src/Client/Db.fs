@@ -63,7 +63,10 @@ type ShoppingItem =
       quantity: string
       unit: string
       ``done``: int
-      created_at: string }
+      created_at: string
+      /// The row this one was grouped into, "" when it is on the list in its
+      /// own right. Grouped rows are drawn under their group, not as items.
+      group_id: string }
 
 /// Row shape of the local `menus` table. A shopping list's twin: only a name.
 type Menu =
@@ -262,7 +265,8 @@ let db =
             "quantity", column.text
             "unit", column.text
             "done", column.integer
-            "created_at", column.text ]
+            "created_at", column.text
+            "group_id", column.text ]
           "menus",
           [ "pantry_id", column.text; "name", column.text; "created_at", column.text; "archived_at", column.text ]
           "menu_recipes",
@@ -451,7 +455,7 @@ let watchShoppingLists (onChange: ShoppingList list -> unit) =
 /// first within each group. The UI picks out the list it is showing.
 let watchShoppingItems (onChange: ShoppingItem list -> unit) =
     let sql =
-        "SELECT id, pantry_id, COALESCE(user_id, '') AS user_id, list_id, name, quantity, unit, done, created_at "
+        "SELECT id, pantry_id, COALESCE(user_id, '') AS user_id, list_id, name, quantity, unit, done, created_at, COALESCE(group_id, '') AS group_id "
         + "FROM shopping_items ORDER BY done, created_at, id"
 
     let query = db.query<ShoppingItem> {| sql = sql; parameters = [||] |}
@@ -642,6 +646,7 @@ let private planAdd
             items
             |> List.tryFind (fun r ->
                 r.list_id = listId
+                && r.group_id = ""
                 && r.name.ToLowerInvariant() = name.ToLowerInvariant()
                 && r.unit = unit
                 && r.``done`` = 0)
@@ -660,7 +665,8 @@ let private planAdd
                   quantity = quantityText quantity
                   unit = unit
                   ``done`` = 0
-                  created_at = nowIso () }
+                  created_at = nowIso ()
+                  group_id = "" }
 
             items @ [ row ], updated, Set.add row.id inserted
 
@@ -718,16 +724,25 @@ let setShoppingItemDone (id: string) (isDone: bool) =
 let updateShoppingItem (id: string) (name: string) (quantity: string) (unit: string) =
     db.execute ("UPDATE shopping_items SET name = ?, quantity = ?, unit = ? WHERE id = ?", [| name; quantity; unit; id |])
 
-/// Merges rows into one: the ones picked come off the list and the row the
-/// plan makes (see `planFreeItemAdd`) goes on in their place. Deleted rather
-/// than checked, so they don't linger in the ticked-off tail.
-let groupShoppingItems (ids: string list) (plan: ShoppingPlan) =
+/// Merges rows into one: the row the plan makes (see `planFreeItemAdd`)
+/// goes on the list, and the ones picked go under it, kept so the group can
+/// say what it stands for and which recipes they came from.
+let groupShoppingItems (ids: string list) (groupId: string) (plan: ShoppingPlan) =
     promise {
-        for id in ids do
-            let! _ = db.execute ("DELETE FROM shopping_items WHERE id = ?", [| id |])
-            ()
-
         do! addToShoppingList plan
+
+        for id in ids do
+            let! _ = db.execute ("UPDATE shopping_items SET group_id = ? WHERE id = ?", [| groupId; id |])
+            ()
+    }
+
+/// Takes a group apart: the rows under it go back on the list as they were,
+/// and the group itself goes.
+let ungroupShoppingItem (groupId: string) =
+    promise {
+        let! _ = db.execute ("UPDATE shopping_items SET group_id = NULL WHERE group_id = ?", [| groupId |])
+        let! _ = db.execute ("DELETE FROM shopping_items WHERE id = ?", [| groupId |])
+        ()
     }
 
 /// Puts the list away; its items stay with it. The next add starts a new one.
