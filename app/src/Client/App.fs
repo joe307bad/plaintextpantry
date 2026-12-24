@@ -66,9 +66,14 @@ type DetailTab =
 
 /// A short message at the bottom of the screen. `Seq` lets a hide scheduled
 /// for an earlier toast leave a newer one alone; `Leaving` keeps it mounted
-/// while the exit animation plays. `Undo` is the shopping item a tap on the
-/// toast un-checks, and is what makes the toast an "Undo" to tap at all.
-type Toast = { Seq: int; Text: string; Leaving: bool; Undo: string option }
+/// while the exit animation plays. `Undo` is what a tap on the toast
+/// un-checks, and is what makes the toast an "Undo" to tap at all.
+type Toast = { Seq: int; Text: string; Leaving: bool; Undo: CheckedOff option }
+
+/// Something just checked off, by id: a grocery, or a purchase.
+and CheckedOff =
+    | Grocery of string
+    | Bought of string
 
 /// What "Archive" puts away: the current grocery list, menu or shopping list.
 /// Archiving is how a new one starts; the next add creates it.
@@ -190,7 +195,8 @@ type Model =
       /// The grocery row being edited in place (after a long press),
       /// and its text as typed so far.
       EditingItem: (string * string) option
-      /// The grocery row swiped left to show its options ("Group").
+      /// The row swiped left to show what is behind it: a grocery's "Group", or
+      /// a purchase's "Open".
       SwipedItem: string option
       /// `Some` while rows are being picked to merge into one: the ones picked
       /// so far, the name the merged row will have, and the name it started
@@ -419,7 +425,7 @@ let private toastAnimationMs = 150
 
 /// Shows a toast for a couple of seconds - twice that when there is an Undo
 /// on it, since a tap target has to be reached before it goes.
-let private toastWith (undo: string option) (text: string) (model: Model) =
+let private toastWith (undo: CheckedOff option) (text: string) (model: Model) =
     let seq = (model.Toast |> Option.map (fun t -> t.Seq) |> Option.defaultValue 0) + 1
 
     { model with Toast = Some { Seq = seq; Text = text; Leaving = false; Undo = undo } },
@@ -429,13 +435,26 @@ let private toastWith (undo: string option) (text: string) (model: Model) =
 let private toast (text: string) (model: Model) = toastWith None text model
 
 /// The toast a checked-off item raises: nothing but "Undo".
-let private undoToast (itemId: string) (model: Model) = toastWith (Some itemId) "" model
+let private undoToast (what: CheckedOff) (model: Model) = toastWith (Some what) "" model
 
 /// Starts the toast's exit, if there is one; otherwise nothing to do.
 let private dismissToast (model: Model) =
     match model.Toast with
     | Some t when not t.Leaving -> { model with Toast = Some { t with Leaving = true } }, after toastAnimationMs (RemoveToast t.Seq)
     | _ -> model, Cmd.none
+
+/// Saves something being checked off or un-checked, with the toast to match:
+/// an Undo when it is checked off, and when it is un-checked - by the Undo
+/// itself, or by tapping the row again - the end of that toast, which is left
+/// with nothing to offer.
+let private withUndo (what: CheckedOff) (isDone: bool) (save: Cmd<Msg>) (model: Model) =
+    let model, toastCmd =
+        match model.Toast with
+        | _ when isDone -> undoToast what model
+        | Some t when t.Undo = Some what -> dismissToast model
+        | _ -> model, Cmd.none
+
+    model, Cmd.batch [ save; toastCmd ]
 
 let private fireAndForget (work: JS.Promise<'a>) =
     Cmd.OfPromise.either (fun () -> work) () (fun _ -> Ignore) (fun err ->
@@ -1250,22 +1269,8 @@ let private updateModel msg model =
             |> List.map (fun i -> if i.id = id then { i with ``done`` = (if isDone then 1 else 0) } else i)
             |> List.sortBy (fun i -> i.``done``, i.created_at, i.id)
 
-        let model = { model with ShoppingItems = items }
-        let save = fireAndForget (Db.setShoppingItemDone id isDone)
-
-        if isDone then
-            // Checking something off can be taken back for a moment.
-            let model, showToast = undoToast id model
-            model, Cmd.batch [ save; showToast ]
-        else
-            // Un-checking it - by the Undo itself, or by tapping the row again -
-            // leaves that toast with nothing to offer.
-            let model, hide =
-                match model.Toast with
-                | Some t when t.Undo = Some id -> dismissToast model
-                | _ -> model, Cmd.none
-
-            model, Cmd.batch [ save; hide ]
+        { model with ShoppingItems = items }
+        |> withUndo (Grocery id) isDone (fireAndForget (Db.setShoppingItemDone id isDone))
     | StartEditItem id ->
         match model.ShoppingItems |> List.tryFind (fun i -> i.id = id) with
         | Some item -> { model with EditingItem = Some(id, Shared.ShoppingItem.text item.quantity item.unit item.name) }, Cmd.none
@@ -1366,12 +1371,12 @@ let private updateModel msg model =
             |> withPurchase plan.Purchase.id id,
             Cmd.batch [ fireAndForget (Db.addPurchase plan); forgetTyping ]
     | SetPurchaseDone(id, isDone) ->
-        withPurchase id (fun p -> { p with ``done`` = (if isDone then 1 else 0) }) model,
-        fireAndForget (Db.setPurchaseDone id isDone)
+        withPurchase id (fun p -> { p with ``done`` = (if isDone then 1 else 0) }) model
+        |> withUndo (Bought id) isDone (fireAndForget (Db.setPurchaseDone id isDone))
     | StartEditPurchase id ->
         match findPurchase id model with
         | Some p ->
-            { model with EditingPurchase = Some { PurchaseId = id; NameDraft = p.name; PriceDraft = p.price } }, Cmd.none
+            { model with SwipedItem = None; EditingPurchase = Some { PurchaseId = id; NameDraft = p.name; PriceDraft = p.price } }, Cmd.none
         | None -> model, Cmd.none
     | EditPurchaseName text ->
         { model with EditingPurchase = model.EditingPurchase |> Option.map (fun e -> { e with NameDraft = text }) }, Cmd.none
@@ -1432,6 +1437,7 @@ let private updateModel msg model =
             { model with
                 PurchaseLists = model.PurchaseLists |> List.filter (fun l -> l.id <> list.id)
                 EditingPurchase = None
+                SwipedItem = None
                 PendingArchive = None },
             fireAndForget (Db.archivePurchaseList list.id)
         | None -> { model with PendingArchive = None }, Cmd.none
@@ -3196,11 +3202,15 @@ let private purchaseEditRow (purchase: Purchase) (edit: PurchaseEdit) dispatch =
                                         button "button" "Look up" (fun () -> dispatch (RecheckPurchase purchase.id))
                                         button "button" "Cancel" (fun () -> dispatch CancelEditPurchase) ] ] ] ] ] ]
 
-/// The box crosses it off, the name goes to the shop, and the price sits at
-/// the right edge, over the total.
+/// A purchase, with a grocery row's manners: a tap anywhere crosses it off,
+/// and it slides left to show what is behind it - the way to the shop, kept
+/// there so that checking something off never opens a page by accident. The
+/// price sits at the right edge, over the total.
 let private purchaseRow (model: Model) (purchase: Purchase) dispatch =
     let isDone = purchase.``done`` <> 0
+    let swiped = model.SwipedItem = Some purchase.id
     let label = Shared.Purchase.label purchase.name purchase.url
+    let onDone isDone = dispatch (SetPurchaseDone(purchase.id, isDone))
 
     // Nothing to say about a price that is there, wherever it came from.
     let missing =
@@ -3214,58 +3224,92 @@ let private purchaseRow (model: Model) (purchase: Purchase) dispatch =
     // made into one.
     let link = Shared.Purchase.link purchase.url
 
+    // A press on one of these is its own, not the start of one on the row.
+    let button (className: string) (label: string) (text: string) (msg: Msg) =
+        Html.button
+            [ prop.type' "button"
+              prop.className ("shrink-0 text-gray-400 " + className)
+              prop.ariaLabel label
+              prop.text text
+              prop.onPointerDown (fun e -> e.stopPropagation ())
+              prop.onClick (fun _ -> dispatch msg) ]
+
     Html.li
         [ prop.key purchase.id
-          prop.className "flex items-start gap-2 py-1 lg:items-center"
+          prop.className "relative overflow-hidden"
           prop.children
-              [ Html.input
-                    [ prop.type' "checkbox"
-                      prop.className "mt-1 shrink-0 lg:mt-0"
-                      prop.ariaLabel $"Cross off {label}"
-                      prop.isChecked isDone
-                      prop.onChange (fun (isChecked: bool) -> dispatch (SetPurchaseDone(purchase.id, isChecked))) ]
-                Html.div
-                    [ prop.className "flex min-w-0 flex-1 flex-col lg:flex-row lg:items-center lg:gap-2"
-                      prop.children
-                          [ let className =
-                                "min-w-0 truncate " + (if isDone then "text-gray-400 line-through" else "")
-
-                            match link with
-                            | Some url ->
-                                Html.a
-                                    [ prop.className (className + " hover:underline")
-                                      prop.href url
-                                      prop.target "_blank"
-                                      prop.rel "noopener noreferrer"
-                                      prop.title label
-                                      prop.text label ]
-                            | None -> Html.span [ prop.className className; prop.text label ]
-
-                            noteSpan
-                                ("shrink-0 text-sm " + (if isDone then "text-gray-300" else "text-gray-400"))
-                                (Shared.Note.text
-                                    [ // First, since a phone cuts the end off.
-                                      missing
-                                      if link.IsSome then Shared.Purchase.host purchase.url
-                                      Shared.Note.addedBy (whoAdded model purchase.user_id) ]) ] ]
-                match Shared.Purchase.cents purchase.price with
-                | Some cents ->
-                    Html.span
-                        [ prop.className ("shrink-0 tabular-nums " + (if isDone then "text-gray-400 line-through" else ""))
-                          prop.text (Shared.Purchase.money purchase.currency cents) ]
+              [ // Behind the row, uncovered as it slides left. A keyboard can't
+                // slide it, so getting here with Tab does.
+                match link with
+                | Some url ->
+                    Html.a
+                        [ // w-22 is `Swipe.width`.
+                          prop.className "absolute inset-y-0 right-0 flex w-22 items-center justify-center bg-gray-800 text-sm font-medium text-white"
+                          prop.href url
+                          prop.target "_blank"
+                          prop.rel "noopener noreferrer"
+                          prop.ariaLabel $"Open {label}"
+                          prop.text "Open"
+                          prop.onFocus (fun _ -> if not swiped then dispatch (SwipeItem(Some purchase.id)))
+                          prop.onClick (fun _ -> dispatch (SwipeItem None)) ]
                 | None -> Html.none
-                Html.button
-                    [ prop.type' "button"
-                      prop.className "shrink-0 text-sm text-gray-400 hover:text-gray-900"
-                      prop.ariaLabel $"Edit {label}"
-                      prop.text "Edit"
-                      prop.onClick (fun _ -> dispatch (StartEditPurchase purchase.id)) ]
-                Html.button
-                    [ prop.type' "button"
-                      prop.className "icon-btn shrink-0 px-1 text-gray-400 hover:text-red-600"
-                      prop.title "Remove from the list"
-                      prop.text "×"
-                      prop.onClick (fun _ -> dispatch (ConfirmPurchaseRemove purchase.id)) ] ] ]
+                Html.div
+                    [ prop.className (
+                          "swipe-row relative flex cursor-pointer select-none items-start gap-2 bg-white py-1 transition-[translate] duration-200 lg:items-center"
+                          + (if swiped then " -translate-x-22" else " translate-x-0")
+                      )
+                      prop.onPointerDown (fun e ->
+                          if e.button = 0 then
+                              e.currentTarget?setPointerCapture (e.pointerId)
+                              Swipe.start e swiped
+                              Press.start e ignore)
+                      prop.onPointerMove (fun e -> if Swipe.move e then Press.cancel () else Press.move e)
+                      prop.onPointerCancel (fun _ ->
+                          Swipe.finish () |> ignore
+                          Press.cancel ())
+                      prop.onPointerUp (fun _ ->
+                          match Swipe.finish () with
+                          | Some isOpen ->
+                              Press.cancel ()
+                              dispatch (SwipeItem(if isOpen && link.IsSome then Some purchase.id else None))
+                          | None ->
+                              match Press.finish () with
+                              | Press.Tap when swiped -> dispatch (SwipeItem None)
+                              | Press.Tap -> onDone (not isDone)
+                              | Press.LongPress
+                              | Press.NoPress -> ())
+                      prop.onContextMenu (fun e -> e.preventDefault ())
+                      prop.children
+                          [ // Drawn for the pointer - the row takes the tap - but still
+                            // the keyboard's.
+                            Html.input
+                                [ prop.type' "checkbox"
+                                  prop.className "pointer-events-none mt-1 shrink-0 lg:mt-0"
+                                  prop.ariaLabel $"Cross off {label}"
+                                  prop.isChecked isDone
+                                  prop.onChange onDone ]
+                            Html.div
+                                [ prop.className "flex min-w-0 flex-1 flex-col lg:flex-row lg:items-center lg:gap-2"
+                                  prop.children
+                                      [ Html.span
+                                            [ prop.className ("min-w-0 truncate " + (if isDone then "text-gray-400 line-through" else ""))
+                                              prop.title label
+                                              prop.text label ]
+                                        noteSpan
+                                            ("shrink-0 text-sm " + (if isDone then "text-gray-300" else "text-gray-400"))
+                                            (Shared.Note.text
+                                                [ // First, since a phone cuts the end off.
+                                                  missing
+                                                  if link.IsSome then Shared.Purchase.host purchase.url
+                                                  Shared.Note.addedBy (whoAdded model purchase.user_id) ]) ] ]
+                            match Shared.Purchase.cents purchase.price with
+                            | Some cents ->
+                                Html.span
+                                    [ prop.className ("shrink-0 tabular-nums " + (if isDone then "text-gray-400 line-through" else ""))
+                                      prop.text (Shared.Purchase.money purchase.currency cents) ]
+                            | None -> Html.none
+                            button "text-sm hover:text-gray-900" $"Edit {label}" "Edit" (StartEditPurchase purchase.id)
+                            button "icon-btn px-1 hover:text-red-600" $"Remove {label}" "×" (ConfirmPurchaseRemove purchase.id) ] ] ] ]
 
 let private purchasesPage (model: Model) dispatch =
     let list = currentPurchaseList model
@@ -3835,12 +3879,17 @@ let View () =
                                               Html.span [ prop.text t.Text ]
 
                                           match t.Undo with
-                                          | Some itemId ->
+                                          | Some what ->
+                                              let undo =
+                                                  match what with
+                                                  | Grocery id -> SetShoppingItemDone(id, false)
+                                                  | Bought id -> SetPurchaseDone(id, false)
+
                                               Html.button
                                                   [ prop.type' "button"
                                                     prop.className "font-semibold text-brand"
                                                     prop.text "Undo"
-                                                    prop.onClick (fun _ -> dispatch (SetShoppingItemDone(itemId, false))) ]
+                                                    prop.onClick (fun _ -> dispatch undo) ]
                                           | None -> Html.none ] ]
                           | None -> Html.none ] ] ]
 

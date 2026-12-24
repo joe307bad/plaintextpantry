@@ -74,7 +74,6 @@ test('shopping list: add, edit, cross off, remove, archive', async ({ page }) =>
   await expect(blank).toHaveValue('');
 
   const mugs = page.getByRole('listitem').filter({ hasText: 'mugs.test' });
-  await expect(mugs.getByRole('link')).toHaveAttribute('href', 'https://mugs.test/two?ref=share');
   await expect(mugs).toContainText('looking it up');
   await expect(page.getByText('2 without a price')).toBeVisible();
 
@@ -84,10 +83,48 @@ test('shopping list: add, edit, cross off, remove, archive', async ({ page }) =>
   await page.getByRole('button', { name: 'Save' }).click();
   await expect(page.getByText('Total $1,229.49')).toBeVisible();
 
-  await page.getByLabel('Cross off Two mugs').check();
+  // A tap on the name crosses it off, offers an Undo, and opens nothing.
+  const box = page.getByLabel('Cross off Two mugs');
+  const pages = page.context().pages().length;
+  await mugs.getByText('Two mugs').click();
+  await expect(box).toBeChecked();
   await expect(page.getByText('$174.99 not crossed off')).toBeVisible();
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(box).not.toBeChecked();
+  await expect(page.getByRole('button', { name: 'Undo' })).toHaveCount(0);
 
-  await mugs.getByTitle('Remove from the list').click();
+  // Dragging it left is what shows the link; a tap then only closes it again.
+  const drag = async (by) => {
+    const at = await mugs.getByText('Two mugs').boundingBox();
+    await page.mouse.move(at.x + 60, at.y + 8);
+    await page.mouse.down();
+    await page.mouse.move(at.x + 60 + by / 2, at.y + 8, { steps: 4 });
+    await page.mouse.move(at.x + 60 + by, at.y + 8, { steps: 4 });
+    await page.mouse.up();
+  };
+  const row = mugs.locator('.swipe-row');
+  const left = async () => Math.round((await row.boundingBox()).x);
+  const rest = await left();
+  await drag(-20);
+  await expect.poll(left).toBe(rest);
+  await drag(-80);
+  await expect.poll(left).toBe(rest - 88);
+  const open = page.getByRole('link', { name: 'Open Two mugs' });
+  await expect(open).toHaveAttribute('href', 'https://mugs.test/two?ref=share');
+  await mugs.getByText('$1,030.00').click();
+  await expect.poll(left).toBe(rest);
+  await expect(box).not.toBeChecked();
+  expect(page.context().pages().length).toBe(pages);
+
+  await drag(-80);
+  await expect.poll(left).toBe(rest - 88);
+  await page.context().route('https://mugs.test/**', (route) => route.fulfill({ body: 'mugs' }));
+  const [shop] = await Promise.all([page.waitForEvent('popup'), open.click()]);
+  await expect(shop).toHaveURL('https://mugs.test/two?ref=share');
+  await shop.close();
+  await expect.poll(left).toBe(rest);
+
+  await page.getByRole('button', { name: 'Remove Two mugs' }).click();
   await page.getByRole('button', { name: 'Remove', exact: true }).click();
   await expect(page.getByText('Total $199.49')).toBeVisible();
 
@@ -95,9 +132,11 @@ test('shopping list: add, edit, cross off, remove, archive', async ({ page }) =>
   await page.getByRole('button', { name: 'Archive' }).last().click();
   await expect(page.getByText('Nothing on the list yet')).toBeVisible();
 
-  // The groceries are another list, and still there.
+  // The groceries are another list, and still there - with their own Undo.
   await page.goto('/groceries');
-  await expect(page.getByText('700 g baby potatoes')).toBeVisible();
+  await page.getByText('700 g baby potatoes').click();
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.getByRole('button', { name: 'Undo' })).toHaveCount(0);
 });
 
 test('menu', async ({ page }) => {
