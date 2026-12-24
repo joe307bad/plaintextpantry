@@ -32,6 +32,31 @@ type PantryMember =
       status: string
       created_at: string }
 
+/// Row shape of the local `purchase_lists` table: what the app calls a
+/// "Shopping list". (`shopping_lists`, below, are the groceries: they had the
+/// name first.) Archived lists are left out by the query, as for groceries.
+type PurchaseList =
+    { id: string
+      pantry_id: string
+      name: string
+      created_at: string }
+
+/// Row shape of the local `purchases` table: a link to something to buy. The
+/// server opens the link once the row has been uploaded and fills in `name`,
+/// `price` and `currency`; `status` is where that has got to (`Shared.Purchase`).
+type Purchase =
+    { id: string
+      pantry_id: string
+      user_id: string
+      list_id: string
+      url: string
+      name: string
+      price: string
+      currency: string
+      status: string
+      ``done``: int
+      created_at: string }
+
 /// Row shape of the local `recipes` table. Field names match SQLite columns.
 /// `pantry_id`, here and on every row below, is the pantry it belongs to:
 /// what the pages filter by, and what decides who else can see it.
@@ -267,6 +292,19 @@ let db =
             "done", column.integer
             "created_at", column.text
             "group_id", column.text ]
+          "purchase_lists",
+          [ "pantry_id", column.text; "name", column.text; "created_at", column.text; "archived_at", column.text ]
+          "purchases",
+          [ "pantry_id", column.text
+            "user_id", column.text
+            "list_id", column.text
+            "url", column.text
+            "name", column.text
+            "price", column.text
+            "currency", column.text
+            "status", column.text
+            "done", column.integer
+            "created_at", column.text ]
           "menus",
           [ "pantry_id", column.text; "name", column.text; "created_at", column.text; "archived_at", column.text ]
           "menu_recipes",
@@ -748,6 +786,123 @@ let ungroupShoppingItem (groupId: string) =
 /// Puts the list away; its items stay with it. The next add starts a new one.
 let archiveShoppingList (id: string) =
     db.execute ("UPDATE shopping_lists SET archived_at = ? WHERE id = ?", [| nowIso (); id |])
+
+// ---------------------------------------------------------------------------
+// Purchases: the "Shopping list" page
+// ---------------------------------------------------------------------------
+
+/// Live un-archived purchase lists, newest first. The head is the one shown
+/// and added to.
+let watchPurchaseLists (onChange: PurchaseList list -> unit) =
+    let sql =
+        "SELECT id, pantry_id, name, created_at FROM purchase_lists WHERE archived_at IS NULL ORDER BY created_at DESC, id"
+
+    let query = db.query<PurchaseList> {| sql = sql; parameters = [||] |}
+
+    query.watch().registerListener
+        { new WatchedQueryListener<PurchaseList> with
+            member _.onData(rows) = onChange (List.ofArray rows)
+            member _.onError(err) = JS.console.error ("watch purchase lists", err) }
+    |> ignore
+
+/// Live purchases across every list, in the order grocery items come in.
+let watchPurchases (onChange: Purchase list -> unit) =
+    let sql =
+        "SELECT id, pantry_id, COALESCE(user_id, '') AS user_id, list_id, url, COALESCE(name, '') AS name, "
+        + "COALESCE(price, '') AS price, COALESCE(currency, '') AS currency, COALESCE(status, '') AS status, done, created_at "
+        + "FROM purchases ORDER BY done, created_at, id"
+
+    let query = db.query<Purchase> {| sql = sql; parameters = [||] |}
+
+    query.watch().registerListener
+        { new WatchedQueryListener<Purchase> with
+            member _.onData(rows) = onChange (List.ofArray rows)
+            member _.onError(err) = JS.console.error ("watch purchases", err) }
+    |> ignore
+
+/// What adding a link does: the list to create when there was none, and the
+/// new row. Shown at once, then handed to `addPurchase`.
+type PurchasePlan =
+    { NewPurchaseList: PurchaseList option
+      Purchase: Purchase }
+
+let planPurchaseAdd (pantryId: string) (userId: string) (lists: PurchaseList list) (url: string) : PurchasePlan =
+    let newList: PurchaseList option =
+        if lists.IsEmpty then
+            Some
+                { id = string (Guid.NewGuid())
+                  pantry_id = pantryId
+                  name = Shared.Purchase.listName DateTime.Now
+                  created_at = nowIso () }
+        else
+            None
+
+    let target: PurchaseList = newList |> Option.defaultWith (fun () -> List.head lists)
+
+    let purchase: Purchase =
+        { id = string (Guid.NewGuid())
+          pantry_id = pantryId
+          user_id = userId
+          list_id = target.id
+          url = url
+          name = ""
+          price = ""
+          currency = ""
+          status = Shared.Purchase.Pending
+          ``done`` = 0
+          created_at = nowIso () }
+
+    { NewPurchaseList = newList
+      Purchase = purchase }
+
+let addPurchase (plan: PurchasePlan) =
+    promise {
+        match plan.NewPurchaseList with
+        | Some list ->
+            let! _ =
+                db.execute (
+                    "INSERT INTO purchase_lists (id, pantry_id, name, created_at) VALUES (?, ?, ?, ?)",
+                    [| list.id; list.pantry_id; list.name; list.created_at |]
+                )
+
+            ()
+        | None -> ()
+
+        let p = plan.Purchase
+
+        let! _ =
+            db.execute (
+                "INSERT INTO purchases (id, pantry_id, user_id, list_id, url, name, price, currency, status, done, created_at) VALUES (?, ?, ?, ?, ?, '', '', '', ?, 0, ?)",
+                [| p.id; p.pantry_id; p.user_id; p.list_id; p.url; p.status; p.created_at |]
+            )
+
+        ()
+    }
+
+let setPurchaseDone (id: string) (isDone: bool) =
+    db.execute ("UPDATE purchases SET done = ? WHERE id = ?", [| (if isDone then 1 else 0); id |])
+
+let updatePurchase (id: string) (name: string) (price: string) =
+    db.execute ("UPDATE purchases SET name = ?, price = ? WHERE id = ?", [| name; price; id |])
+
+/// Asks the server to open the link again.
+///
+/// Through 'failed' first, in a write of its own: a row still waiting on a
+/// lookup that never came back is 'pending' already, and only a change to the
+/// column is uploaded.
+let recheckPurchase (id: string) =
+    promise {
+        let! _ = db.execute ("UPDATE purchases SET status = ? WHERE id = ?", [| Shared.Purchase.Failed; id |])
+        let! _ = db.execute ("UPDATE purchases SET status = ? WHERE id = ?", [| Shared.Purchase.Pending; id |])
+        ()
+    }
+
+let removePurchase (id: string) =
+    db.execute ("DELETE FROM purchases WHERE id = ?", [| id |])
+
+/// Puts the list away, links and all. The next link starts a new one.
+let archivePurchaseList (id: string) =
+    db.execute ("UPDATE purchase_lists SET archived_at = ? WHERE id = ?", [| nowIso (); id |])
 
 // ---------------------------------------------------------------------------
 // Menus

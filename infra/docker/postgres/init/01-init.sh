@@ -73,7 +73,34 @@ CREATE TABLE shopping_items (
     created_at  timestamptz NOT NULL DEFAULT now()
 );
 
--- A menu is a shopping list's twin for recipes: a name, plus one
+-- What the app calls the "Shopping list": links to things to buy, whose name
+-- and price the server reads off the page (Server/Product.fs). What it calls
+-- "Groceries" is shopping_lists and shopping_items, which had the name first.
+CREATE TABLE purchase_lists (
+    id          uuid PRIMARY KEY,
+    user_id     text NOT NULL,
+    pantry_id   uuid NOT NULL,
+    name        text NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    archived_at timestamptz
+);
+CREATE TABLE purchases (
+    id          uuid PRIMARY KEY,
+    user_id     text NOT NULL,
+    pantry_id   uuid NOT NULL,
+    list_id     uuid NOT NULL,
+    url         text NOT NULL,
+    name        text NOT NULL DEFAULT '',
+    -- "1844.85", or '' when it isn't known; the currency is an ISO code.
+    price       text NOT NULL DEFAULT '',
+    currency    text NOT NULL DEFAULT '',
+    -- 'pending' until the server has opened the link, then 'found' or 'failed'.
+    status      text NOT NULL DEFAULT 'pending',
+    done        integer NOT NULL DEFAULT 0,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- A menu is a grocery list's twin for recipes: a name, plus one
 -- menu_recipes row per recipe added (the same recipe may be added twice).
 -- No foreign keys, like the rest of the schema: rows arrive from the sync
 -- upload queue in client order and deletes are cascaded by the app.
@@ -96,7 +123,7 @@ CREATE TABLE menu_recipes (
 );
 
 -- A side dish noted under a menu entry ("rice" under the curry). `done`
--- is checked off from the shopping list, which shows the current menu's
+-- is checked off from the grocery list, which shows the current menu's
 -- sides beneath its own items.
 CREATE TABLE menu_sides (
     id              uuid PRIMARY KEY,
@@ -150,6 +177,9 @@ CREATE INDEX recipe_tags_tag_id ON recipe_tags (tag_id);
 CREATE INDEX recipes_pantry_id ON recipes (pantry_id);
 CREATE INDEX shopping_lists_pantry_id ON shopping_lists (pantry_id);
 CREATE INDEX shopping_items_pantry_id ON shopping_items (pantry_id);
+CREATE INDEX purchase_lists_pantry_id ON purchase_lists (pantry_id);
+CREATE INDEX purchases_pantry_id ON purchases (pantry_id);
+CREATE INDEX purchases_list_id ON purchases (list_id);
 CREATE INDEX menus_pantry_id ON menus (pantry_id);
 CREATE INDEX menu_recipes_pantry_id ON menu_recipes (pantry_id);
 CREATE INDEX menu_sides_pantry_id ON menu_sides (pantry_id);

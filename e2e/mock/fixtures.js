@@ -139,7 +139,7 @@ const tags = [
   { id: 'b2000000-0000-4000-8000-000000000004', name: 'takes all day', on: [1, 6] },
 ];
 
-/// The current shopping list. Names that match an ingredient in a recipe
+/// The current grocery list. Names that match an ingredient in a recipe
 /// above pick up a "from Focaccia" note on their own - nothing links them.
 const shoppingItems = [
   { name: 'chicken thighs', quantity: '6', unit: '', done: 0, by: SAM },
@@ -150,6 +150,16 @@ const shoppingItems = [
   { name: 'coffee beans', quantity: 'a bag', unit: '', done: 0, by: DANA },
   { name: 'lemon', quantity: '3', unit: '', done: 1, by: SAM },
   { name: 'olive oil', quantity: '1', unit: 'bottle', done: 1, by: SAM },
+];
+
+/// The current shopping list: links, as the server leaves them once it has
+/// opened each one - priced, crossed off, still being looked up, and one from a
+/// shop that wouldn't answer.
+const purchases = [
+  { url: 'https://www.amazon.com/dp/B000000001', name: 'Balloon Whisk, Stainless Steel, 11 Inch', price: '9.99', currency: 'USD', status: 'found', done: 0, by: SAM },
+  { url: 'https://www.kettles.test/products/gooseneck', name: 'Gooseneck Pour-over Kettle', price: '165.00', currency: 'USD', status: 'found', done: 0, by: DANA },
+  { url: 'https://shop.linens.test/tea-towels', name: '', price: '', currency: '', status: 'failed', done: 0, by: DANA },
+  { url: 'https://www.amazon.com/dp/B000000002', name: 'Instant-read Thermometer', price: '24.50', currency: 'USD', status: 'found', done: 1, by: SAM },
 ];
 
 /// The current menu: what the week looks like, with the odd side noted under
@@ -222,7 +232,7 @@ export function rows(now = new Date()) {
   const listId = 'e5000000-0000-4000-8000-000000000001';
   put('shopping_lists', listId, {
     pantry_id: PANTRY,
-    name: `SL-${twoDigit(now.getMonth() + 1)}${twoDigit(now.getDate())}`,
+    name: `G-${twoDigit(now.getMonth() + 1)}${twoDigit(now.getDate())}`,
     created_at: iso(now, 2),
     archived_at: null,
   });
@@ -236,6 +246,23 @@ export function rows(now = new Date()) {
       unit: item.unit,
       done: item.done,
       created_at: iso(now, 2, i),
+    });
+  });
+
+  const purchaseListId = '3a000000-0000-4000-8000-000000000001';
+  put('purchase_lists', purchaseListId, {
+    pantry_id: PANTRY,
+    name: `SL-${twoDigit(now.getMonth() + 1)}${twoDigit(now.getDate())}`,
+    created_at: iso(now, 4),
+    archived_at: null,
+  });
+  purchases.forEach(({ by, ...purchase }, i) => {
+    put('purchases', `4b000000-0000-4000-8000-${twoDigit(i).padStart(12, '0')}`, {
+      pantry_id: PANTRY,
+      user_id: by,
+      list_id: purchaseListId,
+      ...purchase,
+      created_at: iso(now, 4, i),
     });
   });
 

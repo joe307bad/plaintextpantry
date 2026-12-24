@@ -122,8 +122,8 @@ scope_text() {
   case "$1" in
     recipes:read)   echo "Read your recipes and tags" ;;
     recipes:write)  echo "Create, edit and delete your recipes and tags" ;;
-    shopping:read)  echo "Read your shopping list" ;;
-    shopping:write) echo "Add to, check off and archive your shopping list" ;;
+    shopping:read)  echo "Read your grocery list" ;;
+    shopping:write) echo "Add to, check off and archive your grocery list" ;;
     menus:read)     echo "Read your menu" ;;
     menus:write)    echo "Add recipes and sides to your menu, and archive it" ;;
     mcp)            echo "Use Plaintext Pantry from an AI assistant" ;;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Takes the five phone screenshots in ./screenshots, from a checkout and
+# Takes the phone screenshots in ./screenshots, from a checkout and
 # nothing else:
 #
 #   ./e2e/run.sh

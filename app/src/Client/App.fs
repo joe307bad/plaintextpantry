@@ -35,8 +35,11 @@ module Router =
 type Page =
     | RecipeList
     | RecipeDetail of id: string
-    | ShoppingList
+    /// Built from recipes, or typed: `ShoppingList`s, in the data.
+    | Groceries
     | Menu
+    /// "Shopping list": links to things to buy, `PurchaseList`s in the data.
+    | Purchases
     | Settings
     | Login
     | Terms
@@ -67,11 +70,18 @@ type DetailTab =
 /// toast un-checks, and is what makes the toast an "Undo" to tap at all.
 type Toast = { Seq: int; Text: string; Leaving: bool; Undo: string option }
 
-/// What "Archive" puts away: the current shopping list or the current menu.
+/// What "Archive" puts away: the current grocery list, menu or shopping list.
 /// Archiving is how a new one starts; the next add creates it.
 type Archivable =
     | CurrentShoppingList
     | CurrentMenu
+    | CurrentPurchaseList
+
+/// A purchase being edited in place, its name and price as typed so far.
+type PurchaseEdit =
+    { PurchaseId: string
+      NameDraft: string
+      PriceDraft: string }
 
 /// Registers the service worker (pwa.js). `onNeedRefresh` is called when a
 /// new version has installed and is waiting, with the function that
@@ -109,6 +119,8 @@ type Synced =
     { Recipes: Recipe list
       ShoppingLists: ShoppingList list
       ShoppingItems: ShoppingItem list
+      PurchaseLists: PurchaseList list
+      Purchases: Purchase list
       Menus: Menu list
       MenuRecipes: MenuRecipe list
       MenuSides: MenuSide list
@@ -125,6 +137,15 @@ type Model =
       ShoppingLists: ShoppingList list
       /// Every list's items; `currentList` picks out the ones on screen.
       ShoppingItems: ShoppingItem list
+      /// Newest first; the head is the list shown and added to.
+      PurchaseLists: PurchaseList list
+      /// Every list's links; `currentPurchaseList` picks out the ones on screen.
+      Purchases: Purchase list
+      /// The blank "Paste a product link" row.
+      NewPurchase: string
+      EditingPurchase: PurchaseEdit option
+      /// Purchase awaiting confirmation to be removed.
+      PendingPurchaseRemove: string option
       /// Newest first; the head is the menu shown and added to.
       Menus: Menu list
       /// Every menu's entries; `currentMenu` picks out the ones on screen.
@@ -164,12 +185,12 @@ type Model =
       /// Recipe whose ingredients are all on the list already, awaiting
       /// confirmation to add them again.
       PendingShoppingAdd: string option
-      /// The blank row at the end of the shopping list.
+      /// The blank row at the end of the grocery list.
       NewItem: string
-      /// The shopping-list row being edited in place (after a long press),
+      /// The grocery row being edited in place (after a long press),
       /// and its text as typed so far.
       EditingItem: (string * string) option
-      /// The shopping-list row swiped left to show its options ("Group").
+      /// The grocery row swiped left to show its options ("Group").
       SwipedItem: string option
       /// `Some` while rows are being picked to merge into one: the ones picked
       /// so far, the name the merged row will have, and the name it started
@@ -215,7 +236,7 @@ type Model =
       Update: (unit -> unit) option
       Toast: Toast option }
 
-/// Shopping-list rows being picked to become one: "Parmesan", "parmesan
+/// Grocery rows being picked to become one: "Parmesan", "parmesan
 /// cheese" and "grated parmesan" from three recipes, made "Parmesan".
 /// The orders the recipe list can be put in, each its natural way round
 /// first: newest first (how it arrives), title A-Z, or quickest to cook
@@ -242,6 +263,21 @@ type Msg =
     | RecipesChanged of Recipe list
     | ShoppingListsChanged of ShoppingList list
     | ShoppingItemsChanged of ShoppingItem list
+    | PurchaseListsChanged of PurchaseList list
+    | PurchasesChanged of Purchase list
+    | NewPurchaseChanged of string
+    | AddPurchase
+    | SetPurchaseDone of id: string * isDone: bool
+    | StartEditPurchase of id: string
+    | EditPurchaseName of string
+    | EditPurchasePrice of string
+    | SaveEditPurchase
+    | CancelEditPurchase
+    /// Has the server open the link again.
+    | RecheckPurchase of id: string
+    | ConfirmPurchaseRemove of id: string
+    | CancelPurchaseRemove
+    | RemovePurchase of id: string
     | MenusChanged of Menu list
     | MenuRecipesChanged of MenuRecipe list
     | AddToMenu of recipeId: string
@@ -249,7 +285,7 @@ type Msg =
     | NewSideChanged of entryId: string * text: string
     | AddSide of entryId: string
     | RemoveSide of id: string
-    /// One shopping-list row can stand for several sides (see `sideGroups`).
+    /// One grocery row can stand for several sides (see `sideGroups`).
     | SetSidesDone of ids: string list * isDone: bool
     | PrintMenu
     | ConfirmMenuRemove of id: string
@@ -339,7 +375,8 @@ let private parseUrl (segments: string list) =
     match segments with
     | [] -> RecipeList
     | [ "recipe"; id ] -> RecipeDetail id
-    | [ "shopping-list" ] -> ShoppingList
+    | [ "groceries" ] -> Groceries
+    | [ "shopping-list" ] -> Purchases
     | [ "menu" ] -> Menu
     | [ "settings" ] -> Settings
     | [ "login" ] -> Login
@@ -347,7 +384,7 @@ let private parseUrl (segments: string list) =
     | [ "privacy" ] -> Privacy
     | _ -> NotFound
 
-/// What the usage counters know each page as - the same eight names as
+/// What the usage counters know each page as - the same names as
 /// `Shared.Usage.sections`, which is what the server will accept. Every
 /// recipe is `recipe`: a line per recipe would be a chart of the library, not
 /// of how much the app is used. `NotFound` is nobody opening anything.
@@ -355,7 +392,8 @@ let private sectionOf page =
     match page with
     | RecipeList -> Some "recipes"
     | RecipeDetail _ -> Some "recipe"
-    | ShoppingList -> Some "shopping-list"
+    | Groceries -> Some "groceries"
+    | Purchases -> Some "shopping-list"
     | Menu -> Some "menu"
     | Settings -> Some "settings"
     | Login -> Some "login"
@@ -414,6 +452,8 @@ let private startSync () =
           Cmd.ofEffect (fun dispatch -> Db.watchRecipes (RecipesChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchShoppingLists (ShoppingListsChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchShoppingItems (ShoppingItemsChanged >> dispatch))
+          Cmd.ofEffect (fun dispatch -> Db.watchPurchaseLists (PurchaseListsChanged >> dispatch))
+          Cmd.ofEffect (fun dispatch -> Db.watchPurchases (PurchasesChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchMenus (MenusChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchMenuRecipes (MenuRecipesChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchMenuSides (MenuSidesChanged >> dispatch))
@@ -452,6 +492,11 @@ let init () =
       Recipes = []
       ShoppingLists = []
       ShoppingItems = []
+      PurchaseLists = []
+      Purchases = []
+      NewPurchase = ""
+      EditingPurchase = None
+      PendingPurchaseRemove = None
       Menus = []
       MenuRecipes = []
       MenuSides = []
@@ -488,6 +533,8 @@ let init () =
         { Recipes = []
           ShoppingLists = []
           ShoppingItems = []
+          PurchaseLists = []
+          Purchases = []
           Menus = []
           MenuRecipes = []
           MenuSides = []
@@ -611,6 +658,9 @@ let private refresh (model: Model) =
                 Edit = None
                 TagFilter = None
                 NewItem = ""
+                NewPurchase = ""
+                EditingPurchase = None
+                PendingPurchaseRemove = None
                 NewTag = ""
                 NewSides = Map.empty
                 EditingItem = None
@@ -625,6 +675,9 @@ let private refresh (model: Model) =
             refilled (fun (l: ShoppingList) -> l.id) (fun l -> l.pantry_id) pantry model.ShoppingLists synced.ShoppingLists
         ShoppingItems =
             refilled (fun (i: ShoppingItem) -> i.id) (fun i -> i.pantry_id) pantry model.ShoppingItems synced.ShoppingItems
+        PurchaseLists =
+            refilled (fun (l: PurchaseList) -> l.id) (fun l -> l.pantry_id) pantry model.PurchaseLists synced.PurchaseLists
+        Purchases = refilled (fun (p: Purchase) -> p.id) (fun p -> p.pantry_id) pantry model.Purchases synced.Purchases
         Menus = refilled (fun (m: Menu) -> m.id) (fun m -> m.pantry_id) pantry model.Menus synced.Menus
         MenuRecipes =
             refilled (fun (e: MenuRecipe) -> e.id) (fun e -> e.pantry_id) pantry model.MenuRecipes synced.MenuRecipes
@@ -687,7 +740,7 @@ let private whoAdded (model: Model) (rowUserId: string) =
         |> Option.map (fun m -> Shared.Pantry.memberName m.name m.email m.user_id)
 
 /// That name as the note beside a row: "(Added by Joe)", and nothing at all
-/// when there is nobody to name. The shopping list and the menu each build
+/// when there is nobody to name. The groceries and the menu each build
 /// their own, folding what else they have to say into the same parenthesis.
 let private addedByNote (model: Model) (rowUserId: string) =
     Shared.Note.text [ Shared.Note.addedBy (whoAdded model rowUserId) ]
@@ -698,6 +751,19 @@ let private findRecipe id (recipes: Recipe list) =
 let private formOf (recipe: Recipe) = { Title = recipe.title; Body = recipe.body }
 
 let private currentList (model: Model) = List.tryHead model.ShoppingLists
+
+let private currentPurchaseList (model: Model) = List.tryHead model.PurchaseLists
+
+let private findPurchase (id: string) (model: Model) =
+    model.Purchases |> List.tryFind (fun p -> p.id = id)
+
+/// The purchases with one of them changed, in the order the query has them.
+let private withPurchase (id: string) (change: Purchase -> Purchase) (model: Model) =
+    { model with
+        Purchases =
+            model.Purchases
+            |> List.map (fun p -> if p.id = id then change p else p)
+            |> List.sortBy (fun p -> p.``done``, p.created_at, p.id) }
 
 /// A group needs something picked and a name of its own: the name it started
 /// from is one of the rows being merged, so keeping it would be no grouping.
@@ -729,7 +795,7 @@ let private currentMenuSides (model: Model) =
         |> List.filter (fun e -> e.menu_id = menu.id)
         |> List.collect (fun e -> model.MenuSides |> List.filter (fun s -> s.menu_recipe_id = e.id))
 
-/// One row per distinct side name for the shopping list: sides on the menu
+/// One row per distinct side name for the groceries: sides on the menu
 /// have to be "green beans" and "green beans" (exact text) to count as one
 /// thing, since only the same spelling is surely the same dish. Each group
 /// keeps the order of its first appearance, and is done when every side in
@@ -894,6 +960,8 @@ let private updateModel msg model =
             PendingMemberRemove = None
             SwipedItem = None
             Grouping = None
+            EditingPurchase = None
+            PendingPurchaseRemove = None
             MenuOpen = false },
         synced
     // Each query holds every pantry's rows; the model keeps those and shows
@@ -922,6 +990,16 @@ let private updateModel msg model =
         { model with
             Synced = { model.Synced with ShoppingItems = items }
             ShoppingItems = inPantry model.Pantry (fun (i: ShoppingItem) -> i.pantry_id) items },
+        Cmd.none
+    | PurchaseListsChanged lists ->
+        { model with
+            Synced = { model.Synced with PurchaseLists = lists }
+            PurchaseLists = inPantry model.Pantry (fun (l: PurchaseList) -> l.pantry_id) lists },
+        Cmd.none
+    | PurchasesChanged purchases ->
+        { model with
+            Synced = { model.Synced with Purchases = purchases }
+            Purchases = inPantry model.Pantry (fun (p: Purchase) -> p.pantry_id) purchases },
         Cmd.none
     | MenusChanged menus ->
         { model with
@@ -1037,7 +1115,7 @@ let private updateModel msg model =
         match model.EditingTag with
         | Some(id, _) -> { model with EditingTag = Some(id, text) }, Cmd.none
         | None -> model, Cmd.none
-    // A blank rename is a cancel, as on the shopping list; deleting is the ×.
+    // A blank rename is a cancel, as on the grocery list; deleting is the ×.
     | SaveEditTag ->
         match model.EditingTag with
         | Some(id, text) when Shared.Tag.clean text <> "" ->
@@ -1119,7 +1197,7 @@ let private updateModel msg model =
             let menu = List.head menus
             let model = { model with Menus = menus; MenuRecipes = entries }
 
-            // The ingredients go on the shopping list too, unless they are all
+            // The ingredients go on the grocery list too, unless they are all
             // there already (adding again would double the quantities).
             let ingredients = ingredientsOf recipe
 
@@ -1270,6 +1348,59 @@ let private updateModel msg model =
             |> List.map (fun i -> if i.group_id = id then { i with group_id = "" } else i)
 
         { model with ShoppingItems = items; SwipedItem = None }, fireAndForget (Db.ungroupShoppingItem id)
+    | NewPurchaseChanged text -> { model with NewPurchase = text }, Cmd.none
+    | AddPurchase ->
+        match model.NewPurchase.Trim(), Shared.Purchase.link model.NewPurchase, model.Pantry with
+        | "", _, _
+        | _, _, None -> model, forgetTyping
+        // What was typed stays put, to be made into one.
+        | _, None, _ -> toast "That isn't a link" model
+        | _, Some url, Some pantry ->
+            let plan = Db.planPurchaseAdd pantry (userId model) model.PurchaseLists url
+
+            { model with
+                PurchaseLists = Option.toList plan.NewPurchaseList @ model.PurchaseLists
+                Purchases = plan.Purchase :: model.Purchases
+                NewPurchase = "" }
+            // Puts the new row in its place.
+            |> withPurchase plan.Purchase.id id,
+            Cmd.batch [ fireAndForget (Db.addPurchase plan); forgetTyping ]
+    | SetPurchaseDone(id, isDone) ->
+        withPurchase id (fun p -> { p with ``done`` = (if isDone then 1 else 0) }) model,
+        fireAndForget (Db.setPurchaseDone id isDone)
+    | StartEditPurchase id ->
+        match findPurchase id model with
+        | Some p ->
+            { model with EditingPurchase = Some { PurchaseId = id; NameDraft = p.name; PriceDraft = p.price } }, Cmd.none
+        | None -> model, Cmd.none
+    | EditPurchaseName text ->
+        { model with EditingPurchase = model.EditingPurchase |> Option.map (fun e -> { e with NameDraft = text }) }, Cmd.none
+    | EditPurchasePrice text ->
+        { model with EditingPurchase = model.EditingPurchase |> Option.map (fun e -> { e with PriceDraft = text }) }, Cmd.none
+    | SaveEditPurchase ->
+        match model.EditingPurchase with
+        | Some e when e.PriceDraft.Trim() <> "" && (Shared.Purchase.cents e.PriceDraft).IsNone ->
+            toast "That isn't a price" model
+        | Some e ->
+            let name = e.NameDraft.Trim()
+            let price = Shared.Purchase.price e.PriceDraft
+
+            { model with EditingPurchase = None }
+            |> withPurchase e.PurchaseId (fun p -> { p with name = name; price = price }),
+            Cmd.batch [ fireAndForget (Db.updatePurchase e.PurchaseId name price); forgetTyping ]
+        | None -> model, Cmd.none
+    | CancelEditPurchase -> { model with EditingPurchase = None }, forgetTyping
+    | RecheckPurchase id ->
+        { model with EditingPurchase = None }
+        |> withPurchase id (fun p -> { p with status = Shared.Purchase.Pending }),
+        Cmd.batch [ fireAndForget (Db.recheckPurchase id); forgetTyping ]
+    | ConfirmPurchaseRemove id -> { model with PendingPurchaseRemove = Some id }, Cmd.none
+    | CancelPurchaseRemove -> { model with PendingPurchaseRemove = None }, Cmd.none
+    | RemovePurchase id ->
+        { model with
+            Purchases = model.Purchases |> List.filter (fun p -> p.id <> id)
+            PendingPurchaseRemove = None },
+        fireAndForget (Db.removePurchase id)
     | ConfirmArchive what -> { model with PendingArchive = Some what }, Cmd.none
     | CancelArchive -> { model with PendingArchive = None }, Cmd.none
     // The model only holds live lists and menus, so dropping the current one
@@ -1294,6 +1425,15 @@ let private updateModel msg model =
                 NewSides = Map.empty
                 PendingArchive = None },
             fireAndForget (Db.archiveMenu menu.id)
+        | None -> { model with PendingArchive = None }, Cmd.none
+    | Archive CurrentPurchaseList ->
+        match currentPurchaseList model with
+        | Some list ->
+            { model with
+                PurchaseLists = model.PurchaseLists |> List.filter (fun l -> l.id <> list.id)
+                EditingPurchase = None
+                PendingArchive = None },
+            fireAndForget (Db.archivePurchaseList list.id)
         | None -> { model with PendingArchive = None }, Cmd.none
     | OpenNewRecipe -> { model with NewRecipe = Some { Title = ""; Body = "" } }, Cmd.none
     | CloseNewRecipe -> { model with NewRecipe = None }, Cmd.none
@@ -1616,8 +1756,9 @@ let private navBar (page: Page) (user: Shared.User) (choices: PantryChoice list)
                           dispatch (UrlChanged []))
                       prop.children [ Html.img [ prop.src "/brand/icon.png"; prop.alt ""; prop.className "h-5 w-5" ] ] ]
                 navLink [] "Recipes" (onRecipes page)
-                navLink [ "shopping-list" ] "Shopping list" (page = ShoppingList)
+                navLink [ "groceries" ] "Groceries" (page = Groceries)
                 navLink [ "menu" ] "Menu" (page = Menu)
+                navLink [ "shopping-list" ] "Shopping list" (page = Purchases)
                 pantrySelect "ml-auto" choices pantry dispatch
                 syncButton "" syncing dispatch
                 settingsCog "" (page = Settings) dispatch
@@ -1651,8 +1792,9 @@ let private mobileMenu (page: Page) (user: Shared.User) (choices: PantryChoice l
                               "sheet-in fixed inset-x-0 bottom-0 z-40 border-t border-gray-200 bg-white px-6 pt-4 pb-safe-16"
                           prop.children
                               [ navLink [] "Recipes" (onRecipes page)
-                                navLink [ "shopping-list" ] "Shopping list" (page = ShoppingList)
+                                navLink [ "groceries" ] "Groceries" (page = Groceries)
                                 navLink [ "menu" ] "Menu" (page = Menu)
+                                navLink [ "shopping-list" ] "Shopping list" (page = Purchases)
                                 // Under the links, where the header's top-right
                                 // corner lands on a phone. The cog keeps its
                                 // place beside the pantry.
@@ -1859,13 +2001,15 @@ let private termsPage dispatch =
 let private privacyPage dispatch =
     legalPage
         "Privacy Policy"
-        [ Html.p "Last updated: September 19, 2026"
+        [ Html.p "Last updated: December 24, 2026"
           Html.p
               "Plaintext Pantry respects your privacy. This policy describes what is collected and how it is used when you use the service."
           Html.p
               "When you sign in, Plaintext Pantry receives basic account information from your identity provider (such as your email address and name). It is used to authenticate you and to keep your data separate from everyone else's."
           Html.p
-              "The recipes and shopping lists you create are stored on Plaintext Pantry's server so they can sync between your devices. They are also kept locally on each device you sign in from. Your content is not sent to third-party providers, and it is not used for anything other than serving it back to you."
+              "The recipes, menus and lists you create are stored on Plaintext Pantry's server so they can sync between your devices. They are also kept locally on each device you sign in from. Your content is not sent to third-party providers, and it is not used for anything other than serving it back to you."
+          Html.p
+              "There is one exception. When you add a product link to your shopping list, Plaintext Pantry's server opens that link to read the product's name and price. The shop sees a request from the server for that page; it is not told who you are."
           Html.p
               "If you connect an AI assistant through the MCP server, that assistant can read and change your recipes and lists on your behalf. What the assistant does with them is governed by its own provider's policy; you can revoke its access at any time."
           Html.p
@@ -1972,7 +2116,7 @@ let private confirmTagDeleteModal (tag: Tag) (recipes: int) dispatch =
     confirmModal $"Delete the tag \"{tag.name}\"? {where}" "Delete" Danger CancelTagDelete (DeleteTag tag.id) dispatch
 
 /// The note beside a row saying where it came from: "(Added by Joe)", and on
-/// the shopping list the recipes the item is called for by as well. Quiet and
+/// the grocery list the recipes the item is called for by as well. Quiet and
 /// small, and on a phone on its own line under the row, indented a little, so
 /// a long one doesn't push the row itself into wrapping; at md there is room
 /// for it on the line. `className` carries the size and colour, which differ
@@ -2186,7 +2330,7 @@ let private listPage (model: Model) (known: CooklangEditor.KnownNames) dispatch 
 /// Shown when every ingredient of the recipe is already on the current list.
 let private confirmShoppingAddModal (recipe: Recipe) dispatch =
     confirmModal
-        "All the ingredients for this recipe are already in the current shopping list. Add them again?"
+        "All the ingredients for this recipe are already in the current grocery list. Add them again?"
         "Add again"
         Primary
         CancelShoppingAdd
@@ -2308,7 +2452,7 @@ module private Press =
         | Held -> LongPress
         | Idle -> NoPress
 
-/// Sliding a shopping-list row sideways, finger down. A drag that goes more
+/// Sliding a grocery row sideways, finger down. A drag that goes more
 /// across than down is a swipe: it takes over from `Press` (no tap, no long
 /// press) and moves the row under the finger; lifting past `openAt` leaves
 /// it open on its options, anything short of that puts it back. Mostly-
@@ -2393,7 +2537,7 @@ let private detailTabs (current: DetailTab) dispatch =
                           prop.onClick (fun _ -> dispatch (SelectDetailTab tab)) ] ] ]
 
 /// One row on a recipe's Tags tab. The box is whether this recipe has the
-/// tag; the manners are a shopping-list row's - a tap anywhere on the row
+/// tag; the manners are a grocery row's - a tap anywhere on the row
 /// puts the tag on or takes it off, a long press turns the name into a field
 /// and renames the tag itself, everywhere it is used. The × deletes it for
 /// good, so it has its own press.
@@ -2463,7 +2607,7 @@ let private tagRow (tag: Tag) (isOn: bool) (editing: string option) (onToggle: u
                                       prop.onPointerDown (fun e -> e.stopPropagation ())
                                       prop.onClick (fun _ -> dispatch (ConfirmTagDelete tag.id)) ] ] ] ] ]
 
-/// The blank row under the tags. Same manners as the shopping list's (Enter
+/// The blank row under the tags. Same manners as the grocery list's (Enter
 /// adds and leaves the field ready for the next one; tapping away adds too),
 /// again without a form of its own.
 let private newTagRow (recipeId: string) (text: string) dispatch =
@@ -2512,7 +2656,7 @@ let private tagsTab (model: Model) (recipeId: string) dispatch =
                           tagRow tag (on.Contains tag.id) (editing tag) (fun () -> dispatch (ToggleTag(recipeId, tag.id))) dispatch
                       newTagRow recipeId model.NewTag dispatch ] ]
           // The long press is the only way to a rename, and unlike the
-          // shopping list this tab is where tags are looked after.
+          // grocery list this tab is where tags are looked after.
           Html.p
               [ prop.className "mt-3 text-sm text-gray-500"
                 prop.text "Tap a tag to put it on this recipe. Long press one to rename it." ] ]
@@ -2555,7 +2699,7 @@ let private detailPage (model: Model) (id: string) (known: CooklangEditor.KnownN
                                       // Shorter on phones so the row stays on one line.
                                       prop.children
                                           [ Html.span [ prop.className "lg:hidden"; prop.text "Add to list" ]
-                                            Html.span [ prop.className "hidden lg:inline"; prop.text "Add to shopping list" ] ] ]
+                                            Html.span [ prop.className "hidden lg:inline"; prop.text "Add to groceries" ] ] ]
                                 Html.button
                                     [ prop.type' "button"
                                       prop.className "ml-auto border border-red-300 px-3 py-1 text-red-600 hover:bg-red-50"
@@ -2621,14 +2765,14 @@ let private newItemRow (text: string) dispatch =
 let private createdAge (createdAt: string) =
     "Created: " + Shared.Created.age DateTime.Now ((DateTime.Parse createdAt).ToLocalTime())
 
-/// How a shopping-list row is behaving: the usual (tap checks, long press
+/// How a grocery row is behaving: the usual (tap checks, long press
 /// edits, swipe left shows its option), or picking rows for a group, when a
 /// tap picks it instead and nothing else does anything.
 type private RowMode =
     | Normal of swiped: bool
     | Picking of picked: bool
 
-/// A shopping-list row: a tap anywhere on it (text or box) checks it, a
+/// A grocery row: a tap anywhere on it (text or box) checks it, a
 /// long press turns the text into a field for editing it. The box is only
 /// drawn for the pointer - the row handles the gesture - but still takes
 /// the keyboard. `editing` is the text typed so far while editing. `note`
@@ -2845,7 +2989,7 @@ let private groupingBar (g: Grouping) dispatch =
                           | n -> $"Group {n}"
                       ) ] ] ]
 
-let private shoppingListPage (model: Model) dispatch =
+let private groceriesPage (model: Model) dispatch =
     let list = currentList model
 
     let items =
@@ -2962,7 +3106,234 @@ let private shoppingListPage (model: Model) dispatch =
           | [] -> Html.none
           | items -> Html.ul [ prop.className "mt-1 flex flex-col gap-1"; prop.children (List.map row items) ] ]
 
-/// The blank row under a menu entry. Same manners as the shopping list's
+// ---------------------------------------------------------------------------
+// Shopping list: links to things to buy
+// ---------------------------------------------------------------------------
+
+let private confirmPurchaseRemoveModal (purchase: Purchase) dispatch =
+    confirmModal
+        $"Remove \"{Shared.Purchase.label purchase.name purchase.url}\" from the shopping list?"
+        "Remove"
+        Danger
+        CancelPurchaseRemove
+        (RemovePurchase purchase.id)
+        dispatch
+
+/// The blank row at the end: paste a link, Enter adds it, and so does tapping
+/// away. The server works out what it is a link to.
+let private newPurchaseRow (text: string) dispatch =
+    Html.li
+        [ prop.key "new"
+          prop.children
+              [ Html.form
+                    [ prop.className "flex items-center gap-2 py-1"
+                      prop.onSubmit (fun e ->
+                          e.preventDefault ()
+                          dispatch AddPurchase)
+                      prop.children
+                          [ Html.input [ prop.type' "checkbox"; prop.disabled true; prop.ariaHidden true; prop.tabIndex -1 ]
+                            Html.input
+                                [ prop.className "min-w-0 flex-1 bg-transparent py-0.5 outline-none placeholder:text-gray-400"
+                                  // Not `url`: the browser would refuse the sentence a shop's
+                                  // share button puts round its link, which `link` reads fine.
+                                  prop.type' "text"
+                                  prop.placeholder "Paste an Amazon or product link"
+                                  prop.ariaLabel "Paste an Amazon or product link"
+                                  prop.autoComplete "off"
+                                  prop.autoCapitalize.off
+                                  prop.custom ("inputMode", "url")
+                                  prop.custom ("enterKeyHint", "done")
+                                  prop.value text
+                                  prop.onChange (NewPurchaseChanged >> dispatch)
+                                  prop.onBlur (fun _ -> dispatch AddPurchase) ] ] ] ] ]
+
+/// A purchase with its name and price open for typing over: for the shop
+/// that wouldn't say, or a name longer than anyone needs. "Look up" asks the
+/// shop again.
+let private purchaseEditRow (purchase: Purchase) (edit: PurchaseEdit) dispatch =
+    let field = "border border-gray-300 px-2 py-1 outline-none focus:border-gray-500"
+
+    let button (kind: string) (text: string) (onClick: unit -> unit) =
+        Html.button
+            [ prop.type' kind
+              prop.className "border border-gray-300 px-3 py-1 text-sm text-gray-700 hover:bg-gray-50"
+              prop.text text
+              if kind = "button" then
+                  prop.onClick (fun _ -> onClick ()) ]
+
+    Html.li
+        [ prop.key purchase.id
+          prop.children
+              [ Html.form
+                    [ prop.className "flex flex-wrap items-center gap-2 py-1"
+                      prop.onSubmit (fun e ->
+                          e.preventDefault ()
+                          dispatch SaveEditPurchase)
+                      prop.onKeyDown (fun e -> if e.key = "Escape" then dispatch CancelEditPurchase)
+                      prop.children
+                          [ Html.input
+                                [ prop.className ("min-w-0 flex-1 " + field)
+                                  prop.type' "text"
+                                  prop.placeholder "Name"
+                                  prop.ariaLabel "Name"
+                                  prop.autoComplete "off"
+                                  prop.autoFocus true
+                                  prop.value edit.NameDraft
+                                  prop.onChange (EditPurchaseName >> dispatch) ]
+                            Html.input
+                                [ prop.className ("w-24 text-right " + field)
+                                  prop.type' "text"
+                                  prop.placeholder "Price"
+                                  prop.ariaLabel "Price"
+                                  prop.autoComplete "off"
+                                  prop.custom ("inputMode", "decimal")
+                                  prop.value edit.PriceDraft
+                                  prop.onChange (EditPurchasePrice >> dispatch) ]
+                            Html.div
+                                [ prop.className "flex gap-2"
+                                  prop.children
+                                      [ button "submit" "Save" ignore
+                                        button "button" "Look up" (fun () -> dispatch (RecheckPurchase purchase.id))
+                                        button "button" "Cancel" (fun () -> dispatch CancelEditPurchase) ] ] ] ] ] ]
+
+/// The box crosses it off, the name goes to the shop, and the price sits at
+/// the right edge, over the total.
+let private purchaseRow (model: Model) (purchase: Purchase) dispatch =
+    let isDone = purchase.``done`` <> 0
+    let label = Shared.Purchase.label purchase.name purchase.url
+
+    // Nothing to say about a price that is there, wherever it came from.
+    let missing =
+        match purchase.price, purchase.status with
+        | _, Shared.Purchase.Pending -> "looking it up…"
+        | "", Shared.Purchase.Failed -> "couldn't look it up"
+        | "", _ -> "no price found"
+        | _ -> ""
+
+    // Another member's client could have written anything; only a web link is
+    // made into one.
+    let link = Shared.Purchase.link purchase.url
+
+    Html.li
+        [ prop.key purchase.id
+          prop.className "flex items-start gap-2 py-1 lg:items-center"
+          prop.children
+              [ Html.input
+                    [ prop.type' "checkbox"
+                      prop.className "mt-1 shrink-0 lg:mt-0"
+                      prop.ariaLabel $"Cross off {label}"
+                      prop.isChecked isDone
+                      prop.onChange (fun (isChecked: bool) -> dispatch (SetPurchaseDone(purchase.id, isChecked))) ]
+                Html.div
+                    [ prop.className "flex min-w-0 flex-1 flex-col lg:flex-row lg:items-center lg:gap-2"
+                      prop.children
+                          [ let className =
+                                "min-w-0 truncate " + (if isDone then "text-gray-400 line-through" else "")
+
+                            match link with
+                            | Some url ->
+                                Html.a
+                                    [ prop.className (className + " hover:underline")
+                                      prop.href url
+                                      prop.target "_blank"
+                                      prop.rel "noopener noreferrer"
+                                      prop.title label
+                                      prop.text label ]
+                            | None -> Html.span [ prop.className className; prop.text label ]
+
+                            noteSpan
+                                ("shrink-0 text-sm " + (if isDone then "text-gray-300" else "text-gray-400"))
+                                (Shared.Note.text
+                                    [ // First, since a phone cuts the end off.
+                                      missing
+                                      if link.IsSome then Shared.Purchase.host purchase.url
+                                      Shared.Note.addedBy (whoAdded model purchase.user_id) ]) ] ]
+                match Shared.Purchase.cents purchase.price with
+                | Some cents ->
+                    Html.span
+                        [ prop.className ("shrink-0 tabular-nums " + (if isDone then "text-gray-400 line-through" else ""))
+                          prop.text (Shared.Purchase.money purchase.currency cents) ]
+                | None -> Html.none
+                Html.button
+                    [ prop.type' "button"
+                      prop.className "shrink-0 text-sm text-gray-400 hover:text-gray-900"
+                      prop.ariaLabel $"Edit {label}"
+                      prop.text "Edit"
+                      prop.onClick (fun _ -> dispatch (StartEditPurchase purchase.id)) ]
+                Html.button
+                    [ prop.type' "button"
+                      prop.className "icon-btn shrink-0 px-1 text-gray-400 hover:text-red-600"
+                      prop.title "Remove from the list"
+                      prop.text "×"
+                      prop.onClick (fun _ -> dispatch (ConfirmPurchaseRemove purchase.id)) ] ] ]
+
+let private purchasesPage (model: Model) dispatch =
+    let list = currentPurchaseList model
+
+    let purchases =
+        match list with
+        | Some list -> model.Purchases |> List.filter (fun p -> p.list_id = list.id)
+        | None -> []
+
+    let todo, ``done`` = purchases |> List.partition (fun p -> p.``done`` = 0)
+
+    let row (purchase: Purchase) =
+        match model.EditingPurchase with
+        | Some edit when edit.PurchaseId = purchase.id -> purchaseEditRow purchase edit dispatch
+        | _ -> purchaseRow model purchase dispatch
+
+    let total (purchases: Purchase list) =
+        Shared.Purchase.total (purchases |> List.map (fun p -> p.price, p.currency))
+
+    let unpriced = purchases |> List.filter (fun p -> (Shared.Purchase.cents p.price).IsNone) |> List.length
+
+    Html.div
+        [ match list with
+          | Some list ->
+              // Bottom-left, as on the other lists.
+              Html.p
+                  [ prop.className "fixed bottom-safe-4 left-4 z-50 flex h-9 items-center rounded-full bg-white px-3 text-sm text-gray-500 shadow-lg shadow-black/15"
+                    prop.text (createdAge list.created_at) ]
+              Html.div
+                  [ prop.className "mb-3 flex items-center justify-between gap-3 lg:justify-start"
+                    prop.children
+                        [ Html.h2 [ prop.className "min-w-0 truncate text-lg font-semibold"; prop.title list.name; prop.text list.name ]
+                          Html.button
+                              [ prop.type' "button"
+                                prop.className "border border-gray-300 px-3 py-1 text-gray-700 hover:bg-gray-50"
+                                prop.text "Archive"
+                                prop.onClick (fun _ -> dispatch (ConfirmArchive CurrentPurchaseList)) ] ] ]
+          | None ->
+              Html.p
+                  [ prop.className "mb-3 text-gray-500"
+                    prop.text "Nothing on the list yet. Paste a link to something you're thinking of buying, and look the list over at the end of the week." ]
+          Html.div
+              [ // Wide enough for a product's name, not so wide that its price is
+                // out of sight of it.
+                prop.className "lg:max-w-4xl"
+                prop.children
+                    [ Html.ul
+                          [ prop.className "flex flex-col gap-1"
+                            prop.children
+                                [ yield! List.map row todo
+                                  newPurchaseRow model.NewPurchase dispatch
+                                  yield! List.map row ``done`` ] ]
+                      if not purchases.IsEmpty then
+                          Html.div
+                              [ prop.className "mt-3 border-t border-gray-200 pt-2 text-right"
+                                prop.children
+                                    [ Html.p
+                                          [ prop.className "font-semibold tabular-nums"
+                                            prop.text $"Total {total purchases}" ]
+                                      match
+                                          Shared.Note.text
+                                              [ if not ``done``.IsEmpty then $"{total todo} not crossed off"
+                                                if unpriced > 0 then $"{unpriced} without a price" ]
+                                      with
+                                      | "" -> Html.none
+                                      | note -> Html.p [ prop.className "text-sm text-gray-400"; prop.text note ] ] ] ] ] ]
+
+/// The blank row under a menu entry. Same manners as the grocery list's
 /// (Enter adds and keeps focus; tapping away adds too), without a checkbox.
 let private newSideRow (entryId: string) (text: string) dispatch =
     Html.li
@@ -3013,13 +3384,14 @@ let private confirmMenuRemoveModal (entry: MenuRecipe) (recipe: Recipe) dispatch
 let private confirmArchiveModal (what: Archivable) (name: string) dispatch =
     let thing =
         match what with
-        | CurrentShoppingList -> "shopping list"
+        | CurrentShoppingList -> "grocery list"
         | CurrentMenu -> "menu"
+        | CurrentPurchaseList -> "shopping list"
 
     confirmModal $"Archive {thing} \"{name}\"? A new one starts the next time you add something." "Archive" Primary CancelArchive (Archive what) dispatch
 
 /// The current menu: its recipes in the order they were added, each with a
-/// badge when the current shopping list already has all its ingredients.
+/// badge when the current grocery list already has all its ingredients.
 let private menuPage (model: Model) dispatch =
     let menu = currentMenu model
     let shown = currentMenuEntries model
@@ -3098,7 +3470,7 @@ let private menuPage (model: Model) dispatch =
                                                                       "text-sm text-gray-400"
                                                                       (Shared.Note.text
                                                                           [ Shared.Note.addedBy (whoAdded model e.user_id)
-                                                                            if inShoppingList then "in shopping list" ]) ] ] ] ]
+                                                                            if inShoppingList then "in groceries" ]) ] ] ] ]
                                           sidesTree
                                               e.id
                                               (model.MenuSides |> List.filter (fun s -> s.menu_recipe_id = e.id))
@@ -3381,8 +3753,9 @@ let View () =
                         [ match model.Page with
                           | RecipeList -> listPage model known dispatch
                           | RecipeDetail id -> detailPage model id known dispatch
-                          | ShoppingList -> shoppingListPage model dispatch
+                          | Groceries -> groceriesPage model dispatch
                           | Menu -> menuPage model dispatch
+                          | Purchases -> purchasesPage model dispatch
                           | Settings -> settingsPage model dispatch
                           | Login
                           | Terms
@@ -3397,6 +3770,9 @@ let View () =
               match model.PendingTagDelete |> Option.bind (fun id -> model.Tags |> List.tryFind (fun t -> t.id = id)) with
               | Some tag ->
                   confirmTagDeleteModal tag (model.RecipeTags |> List.filter (fun l -> l.tag_id = tag.id) |> List.length) dispatch
+              | None -> Html.none
+              match model.PendingPurchaseRemove |> Option.bind (fun id -> findPurchase id model) with
+              | Some purchase -> confirmPurchaseRemoveModal purchase dispatch
               | None -> Html.none
               match model.PendingMemberRemove |> Option.bind (fun id -> model.Members |> List.tryFind (fun m -> m.id = id)) with
               | Some entry -> confirmMemberRemoveModal entry dispatch
@@ -3415,6 +3791,10 @@ let View () =
               | Some CurrentMenu ->
                   match currentMenu model with
                   | Some menu -> confirmArchiveModal CurrentMenu menu.name dispatch
+                  | None -> Html.none
+              | Some CurrentPurchaseList ->
+                  match currentPurchaseList model with
+                  | Some list -> confirmArchiveModal CurrentPurchaseList list.name dispatch
                   | None -> Html.none
               | None -> Html.none
               // Bottom centre, above the phone's bottom row (menu button,

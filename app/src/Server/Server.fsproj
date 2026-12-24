@@ -11,6 +11,7 @@
     <Compile Include="Jwt.fs" />
     <Compile Include="Auth.fs" />
     <Compile Include="Db.fs" />
+    <Compile Include="Product.fs" />
     <Compile Include="Mcp.fs" />
     <Compile Include="Api.fs" />
     <Compile Include="Program.fs" />

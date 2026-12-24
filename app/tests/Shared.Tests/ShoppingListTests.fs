@@ -5,9 +5,9 @@ open Xunit
 open Shared
 
 [<Fact>]
-let ``default name is SL- plus zero-padded month and day`` () =
-    Assert.Equal("SL-0305", ShoppingList.defaultName (DateTime(2026, 3, 5)))
-    Assert.Equal("SL-1231", ShoppingList.defaultName (DateTime(2026, 12, 31)))
+let ``default name is G- plus zero-padded month and day`` () =
+    Assert.Equal("G-0305", ShoppingList.defaultName (DateTime(2026, 3, 5)))
+    Assert.Equal("G-1231", ShoppingList.defaultName (DateTime(2026, 12, 31)))
 
 [<Theory>]
 [<InlineData(0, "today")>]

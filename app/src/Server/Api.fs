@@ -53,6 +53,36 @@ let private counted (ops: CrudOp list) =
     |> List.countBy (fun op -> op.Table, action op)
     |> List.map (fun ((table, action), count) -> table, action, count)
 
+/// Opens the product pages an upload asked about and writes down the name and
+/// price each one gives. A row asks by arriving with - or being set back to -
+/// `Purchase.Pending`, so a link pasted with no signal is looked up when the
+/// device next syncs, and the answer comes back down like any other change.
+///
+/// Only ever handed the ops the database took. Not waited on: a slow shop is
+/// no reason to hold up somebody's upload queue.
+let private lookUpPurchases (config: Config) (applied: CrudOp list) =
+    let asked =
+        applied
+        |> List.filter (fun op ->
+            op.Table = "purchases" && op.Op <> "DELETE" && op.Data.TryFind "status" = Some(Some Purchase.Pending))
+        |> List.map (fun op -> op.Id)
+        |> List.distinct
+
+    for id in asked do
+        task {
+            try
+                match! Db.purchaseUrl config.ConnectionString id with
+                | None -> ()
+                | Some url ->
+                    match! Product.lookUp url with
+                    | Some p ->
+                        do! Db.fillPurchase config.ConnectionString id Purchase.Found p.Name p.Price p.Currency
+                    | None -> do! Db.fillPurchase config.ConnectionString id Purchase.Failed None None None
+            with e ->
+                eprintfn "purchase %s: %s" id e.Message
+        }
+        |> ignore
+
 let private upload (config: Config) : HttpHandler =
     fun next ctx ->
         task {
@@ -65,6 +95,7 @@ let private upload (config: Config) : HttpHandler =
             | Ok ops ->
                 let! applied = Db.applyCrud config.ConnectionString user ops
                 Server.Usage.changes config "app" (counted applied)
+                lookUpPurchases config applied
                 return! Successful.NO_CONTENT next ctx
         }
 
@@ -73,7 +104,7 @@ let private upload (config: Config) : HttpHandler =
 /// No session required, and it cannot have one: the login page is the page
 /// nobody signed in ever sees. The body is a section name, checked against
 /// the fixed list in `Shared.Usage`, so the most anyone can do by posting here
-/// all day is inflate one of eight counters - not write new rows, new columns
+/// all day is inflate one of its counters - not write new rows, new columns
 /// or new tables into a database this app shares with two others.
 let private pageview (config: Config) : HttpHandler =
     fun next ctx ->

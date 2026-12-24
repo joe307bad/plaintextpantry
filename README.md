@@ -3,8 +3,10 @@
 A local-first, open source, minimalist recipe and grocery list manager.
 Recipes are plain text in [Cooklang](https://cooklang.org) (`@flour{2%cups}`,
 `#pan{}`, `~{10%minutes}`), so ingredients fall out of the recipe for free:
-add a recipe to the shopping list, or collect recipes onto a menu and see
-which ones the list already covers. Everything works offline and syncs
+add a recipe to your groceries, or collect recipes onto a menu and see
+which ones the list already covers. A separate shopping list takes Amazon and
+other product links, looks up what each one is and costs, and adds them up, for
+a look over the week's purchases before making them. Everything works offline and syncs
 between devices when it can. An MCP endpoint lets an AI assistant read and
 edit your recipes and lists on your behalf.
 
@@ -12,9 +14,9 @@ Live at [plaintextpantry.com](https://plaintextpantry.com).
 
 ## On a phone
 
-| Recipes | A recipe | Shopping list | Menu | Settings |
-|:--:|:--:|:--:|:--:|:--:|
-| <img src="e2e/screenshots/recipes.png" alt="The recipe list, with tag filters across the top" width="150"> | <img src="e2e/screenshots/recipe-cooklang.png" alt="A recipe open on its Cooklang tab, syntax highlighted" width="150"> | <img src="e2e/screenshots/shopping-list.png" alt="The shopping list, items noting the recipe they came from" width="150"> | <img src="e2e/screenshots/menu.png" alt="The menu, four recipes with sides under them" width="150"> | <img src="e2e/screenshots/settings.png" alt="Settings: the pantry name, its QR code and its members" width="150"> |
+| Recipes | A recipe | Groceries | Menu | Shopping list | Settings |
+|:--:|:--:|:--:|:--:|:--:|:--:|
+| <img src="e2e/screenshots/recipes.png" alt="The recipe list, with tag filters across the top" width="150"> | <img src="e2e/screenshots/recipe-cooklang.png" alt="A recipe open on its Cooklang tab, syntax highlighted" width="150"> | <img src="e2e/screenshots/groceries.png" alt="The grocery list, items noting the recipe they came from" width="150"> | <img src="e2e/screenshots/menu.png" alt="The menu, four recipes with sides under them" width="150"> | <img src="e2e/screenshots/shopping-list.png" alt="The shopping list, product links with their prices and a total" width="150"> | <img src="e2e/screenshots/settings.png" alt="Settings: the pantry name, its QR code and its members" width="150"> |
 
 Taken at iPhone SE size by the run in [`e2e/`](e2e): the real client against a
 mock backend, so the household is invented but nothing about the app is.
@@ -28,7 +30,7 @@ Everything is F#, front to back, with one Cooklang parser shared by both.
 |---|---|
 | **Client** | [Fable](https://fable.io) → JavaScript, [Elmish](https://elmish.github.io) + [Feliz](https://zaid-ajaj.github.io/Feliz/) (React 19), Tailwind v4, Vite, CodeMirror 6 for the recipe editor |
 | **Local data** | [PowerSync](https://www.powersync.com) — a SQLite database in the browser (wa-sqlite) that syncs with Postgres. The UI reads live queries and writes locally; sync happens behind it |
-| **Server** | ASP.NET Core 10 + [Giraffe](https://giraffe.wiki). Signs users in, applies PowerSync's upload queue to Postgres, mints sync tokens, and serves the MCP tools |
+| **Server** | ASP.NET Core 10 + [Giraffe](https://giraffe.wiki). Signs users in, applies PowerSync's upload queue to Postgres, mints sync tokens, reads names and prices off product links, and serves the MCP tools |
 | **Shared** | `app/src/Shared`: the Cooklang parser, JSON codecs (Thoth), and the small bits of domain logic; compiled once for .NET and once by Fable |
 | **Identity** | Keycloak, brokering Google sign-in; also the OAuth server for MCP clients |
 | **Infra** | Postgres 16, Caddy (auto-HTTPS, static files), Docker Compose, Terraform, one arm64 EC2 box |

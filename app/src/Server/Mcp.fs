@@ -58,7 +58,7 @@ let bodyDoc = "Cooklang source.\n\n" + cooklangDoc
 /// Handed to the client when it connects, so the dialect is known before the
 /// first recipe is written rather than after it comes back wrong.
 let instructions =
-    $"""Plaintext Pantry: one household's recipes, shopping list and weekly menu. Recipes are written in Cooklang, and the shopping list and menu are built out of them - an ingredient on the list knows which recipes still call for it.
+    $"""Plaintext Pantry: one household's recipes, grocery list and weekly menu. Recipes are written in Cooklang, and the grocery list and menu are built out of them - an ingredient on the list knows which recipes still call for it. The grocery list is what the tools call the shopping list; the app also has a separate "Shopping list" page of product links, which these tools do not reach.
 
 A recipe body looks like this:
 
@@ -110,7 +110,7 @@ type SideGroup =
 
 /// The newest list with its items. `Id` and `Name` are null when the user
 /// has no list yet; add_shopping_items makes one. `MenuSides` are the
-/// current menu's sides, shown under the items on the shopping list page.
+/// current menu's sides, shown under the items on the groceries page.
 type ShoppingList =
     { Id: string
       Name: string
@@ -172,7 +172,7 @@ let private side (s: Db.MenuSideRow) : MenuSide =
       Done = s.Done }
 
 /// One group per distinct side name (exact text), in order of first
-/// appearance, the way the shopping list page shows them.
+/// appearance, the way the groceries page shows them.
 let private sideGroups (sides: Db.MenuSideRow list) =
     sides
     |> List.groupBy (fun s -> s.Name)
@@ -442,7 +442,7 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
         }
 
     [<McpServerTool(Name = "get_shopping_list");
-      Description("The current shopping list (the newest un-archived one) and its items, unchecked first, plus the current menu's sides grouped by name. Each item's recipes are the recipes whose Cooklang still names that ingredient. id and name are null until something has been added.")>]
+      Description("The current grocery list (the newest un-archived one) and its items, unchecked first, plus the current menu's sides grouped by name. Each item's recipes are the recipes whose Cooklang still names that ingredient. id and name are null until something has been added.")>]
     member _.GetShoppingList() : Task<ShoppingList> =
         task {
             require "shopping:read"
@@ -468,7 +468,7 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
         }
 
     [<McpServerTool(Name = "add_shopping_items");
-      Description("Add items to the current shopping list, creating one named SL-MMDD (today) if the user has none.")>]
+      Description("Add items to the current grocery list, creating one named G-MMDD (today) if the user has none.")>]
     member _.AddShoppingItems([<Description("Items to add")>] items: NewShoppingItem list) : Task<ShoppingItem list> =
         task {
             require "shopping:write"
@@ -496,7 +496,7 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
             return (if ok then "Updated." else "No such item.")
         }
 
-    [<McpServerTool(Name = "remove_shopping_item"); Description("Remove an item from the shopping list.")>]
+    [<McpServerTool(Name = "remove_shopping_item"); Description("Remove an item from the grocery list.")>]
     member _.RemoveShoppingItem([<Description("Item id")>] id: string) : Task<string> =
         task {
             require "shopping:write"
@@ -505,14 +505,14 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
         }
 
     [<McpServerTool(Name = "archive_shopping_list");
-      Description("Put the current shopping list away, items and all. This is how a new list starts: the next add creates one named SL-MMDD.")>]
+      Description("Put the current grocery list away, items and all. This is how a new list starts: the next add creates one named G-MMDD.")>]
     member _.ArchiveShoppingList() : Task<string> =
         task {
             require "shopping:write"
             let! list = Db.latestShoppingList cs user.Id
 
             match list with
-            | None -> return "No shopping list to archive."
+            | None -> return "No grocery list to archive."
             | Some l ->
                 let! _ = Db.archiveShoppingList cs user.Id l.Id
                 return $"Archived {l.Name}."
@@ -521,7 +521,7 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
     // --- menus ---------------------------------------------------------------
 
     [<McpServerTool(Name = "get_menu");
-      Description("The current menu (the newest un-archived one): its recipes in the order added, each with its sides and whether the shopping list already has all its ingredients. id and name are null until something has been added.")>]
+      Description("The current menu (the newest un-archived one): its recipes in the order added, each with its sides and whether the grocery list already has all its ingredients. id and name are null until something has been added.")>]
     member _.GetMenu() : Task<Menu> =
         task {
             require "menus:read"
@@ -553,7 +553,7 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
         }
 
     [<McpServerTool(Name = "add_to_menu");
-      Description("Add a recipe to the current menu, creating one named M-MMDD-word-word (today, plus two random words) if the user has none, and put its ingredients on the shopping list (skipped when they are all there already). The same recipe can be added more than once.")>]
+      Description("Add a recipe to the current menu, creating one named M-MMDD-word-word (today, plus two random words) if the user has none, and put its ingredients on the grocery list (skipped when they are all there already). The same recipe can be added more than once.")>]
     member _.AddToMenu([<Description("Recipe id")>] recipeId: string) : Task<MenuEntry> =
         task {
             require "menus:write"
@@ -591,7 +591,7 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
                       InShoppingList = allIngredientsPresent items r.Body }
         }
 
-    [<McpServerTool(Name = "remove_from_menu"); Description("Take a recipe off the menu, with any sides under it. The shopping list is left alone.")>]
+    [<McpServerTool(Name = "remove_from_menu"); Description("Take a recipe off the menu, with any sides under it. The grocery list is left alone.")>]
     member _.RemoveFromMenu([<Description("Menu entry id, from get_menu")>] id: string) : Task<string> =
         task {
             require "menus:write"
@@ -600,7 +600,7 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
         }
 
     [<McpServerTool(Name = "add_menu_sides");
-      Description("Note side dishes under a recipe on the menu (\"rice\", \"green beans\"). They show on the shopping list too, where sides with the same name across recipes count up as one line.")>]
+      Description("Note side dishes under a recipe on the menu (\"rice\", \"green beans\"). They show on the grocery list too, where sides with the same name across recipes count up as one line.")>]
     member _.AddMenuSides
         ([<Description("Menu entry id, from get_menu")>] entryId: string, [<Description("Side names")>] names: string list)
         : Task<MenuSide list> =
@@ -618,7 +618,7 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
                 return sides |> List.filter (fun s -> List.contains s.Id ids) |> List.map side
         }
 
-    [<McpServerTool(Name = "set_menu_side_done"); Description("Check a side off on the shopping list (or un-check it).")>]
+    [<McpServerTool(Name = "set_menu_side_done"); Description("Check a side off on the grocery list (or un-check it).")>]
     member _.SetMenuSideDone
         ([<Description("Side id")>] id: string, [<Description("true = checked off")>] isDone: bool)
         : Task<string> =

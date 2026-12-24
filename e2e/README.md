@@ -1,6 +1,6 @@
 # Screenshots
 
-The five phone screenshots in the project README, taken by a browser driving
+The phone screenshots in the project README, taken by a browser driving
 the real client:
 
 ```sh
@@ -10,7 +10,7 @@ the real client:
 Docker is the only prerequisite, and nothing else on your machine is touched -
 no Postgres, no PowerSync, no Keycloak, no F# server, no database to seed, and
 no dev stack running alongside. The run builds the client from source, serves
-it behind a mock backend, photographs five pages at iPhone SE size, writes them
+it behind a mock backend, photographs six pages at iPhone SE size, writes them
 to `screenshots/`, and tears everything down.
 
 ## How the data gets there
@@ -29,7 +29,7 @@ stream, and `mock/server.js` is the whole backend:
 | everything else | the built client, with the SPA fallback Caddy does in production |
 
 The rows come from `mock/fixtures.js` — a household called Maple Street, two
-people in it, six recipes in Cooklang, a shopping list, a menu with sides, and
+people in it, six recipes in Cooklang, groceries, a shopping list, a menu with sides, and
 four tags. Dates are relative to the moment the run starts, so "2 days ago"
 always reads right. Ids are fixed, so `/recipe/<id>` is the same recipe every
 time.

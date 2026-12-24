@@ -40,6 +40,18 @@ let private tables =
             "done", "integer"
             "created_at", "timestamptz"
             "group_id", "uuid" ]
+          "purchase_lists",
+          [ "pantry_id", "uuid"; "name", "text"; "created_at", "timestamptz"; "archived_at", "timestamptz" ]
+          "purchases",
+          [ "pantry_id", "uuid"
+            "list_id", "uuid"
+            "url", "text"
+            "name", "text"
+            "price", "text"
+            "currency", "text"
+            "status", "text"
+            "done", "integer"
+            "created_at", "timestamptz" ]
           "menus",
           [ "pantry_id", "uuid"; "name", "text"; "created_at", "timestamptz"; "archived_at", "timestamptz" ]
           "menu_recipes",
@@ -390,6 +402,55 @@ let ensureOwnPantry (connectionString: string) (userId: string) (email: string) 
 
         do! tx.CommitAsync()
         return id
+    }
+
+// ---------------------------------------------------------------------------
+// Purchases: the shopping list's product links
+// ---------------------------------------------------------------------------
+
+/// The link on a purchase; `None` if the row has gone.
+let purchaseUrl (connectionString: string) (id: string) : Task<string option> =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+        use cmd = new NpgsqlCommand("SELECT url FROM purchases WHERE id = @id::uuid", conn)
+        param cmd "id" (Some id)
+        let! found = cmd.ExecuteScalarAsync()
+        return found |> Option.ofObj |> Option.map string
+    }
+
+/// Writes down what a link turned out to be. A name already there stays - it
+/// is one somebody typed, or one looked up before - and a price is only
+/// replaced by another price.
+let fillPurchase
+    (connectionString: string)
+    (id: string)
+    (status: string)
+    (name: string option)
+    (price: string option)
+    (currency: string option)
+    : Task =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+
+        use cmd =
+            new NpgsqlCommand(
+                "UPDATE purchases SET status = @status, "
+                + "name = CASE WHEN name = '' THEN COALESCE(@name::text, '') ELSE name END, "
+                + "price = COALESCE(@price::text, price), "
+                + "currency = CASE WHEN @price::text IS NULL THEN currency ELSE COALESCE(@currency::text, '') END "
+                + "WHERE id = @id::uuid",
+                conn
+            )
+
+        param cmd "id" (Some id)
+        param cmd "status" (Some status)
+        param cmd "name" name
+        param cmd "price" price
+        param cmd "currency" currency
+        let! _ = cmd.ExecuteNonQueryAsync()
+        ()
     }
 
 // ---------------------------------------------------------------------------

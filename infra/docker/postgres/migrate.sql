@@ -158,3 +158,33 @@ END $$;
 -- row that is on the list in its own right.
 ALTER TABLE shopping_items ADD COLUMN IF NOT EXISTS group_id uuid;
 CREATE INDEX IF NOT EXISTS shopping_items_group_id ON shopping_items (group_id);
+
+-- What the app calls the "Shopping list": links to things to buy, whose name
+-- and price the server reads off the page (Server/Product.fs). What it calls
+-- "Groceries" is shopping_lists and shopping_items, which had the name first.
+CREATE TABLE IF NOT EXISTS purchase_lists (
+    id          uuid PRIMARY KEY,
+    user_id     text NOT NULL,
+    pantry_id   uuid NOT NULL,
+    name        text NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    archived_at timestamptz
+);
+CREATE TABLE IF NOT EXISTS purchases (
+    id          uuid PRIMARY KEY,
+    user_id     text NOT NULL,
+    pantry_id   uuid NOT NULL,
+    list_id     uuid NOT NULL,
+    url         text NOT NULL,
+    name        text NOT NULL DEFAULT '',
+    -- "1844.85", or '' when it isn't known; the currency is an ISO code.
+    price       text NOT NULL DEFAULT '',
+    currency    text NOT NULL DEFAULT '',
+    -- 'pending' until the server has opened the link, then 'found' or 'failed'.
+    status      text NOT NULL DEFAULT 'pending',
+    done        integer NOT NULL DEFAULT 0,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS purchase_lists_pantry_id ON purchase_lists (pantry_id);
+CREATE INDEX IF NOT EXISTS purchases_pantry_id ON purchases (pantry_id);
+CREATE INDEX IF NOT EXISTS purchases_list_id ON purchases (list_id);

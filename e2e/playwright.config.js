@@ -1,6 +1,6 @@
 import { defineConfig } from '@playwright/test';
 
-// One browser, one phone, five screenshots. Serial: they share an origin, and
+// One browser, one phone, six screenshots. Serial: they share an origin, and
 // so the OPFS database PowerSync keeps there - two of them syncing at once is
 // two tabs fighting over one file for no gain.
 export default defineConfig({

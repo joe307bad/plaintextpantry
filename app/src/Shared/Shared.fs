@@ -20,10 +20,10 @@ module Created =
         | d -> $"{d} days ago"
 
 /// The grey note beside a row, saying what there is to say about where it
-/// came from: who put it there, which recipes a shopping-list item is called
+/// came from: who put it there, which recipes a grocery item is called
 /// for by, whether a menu entry's ingredients are on the list. One
 /// parenthesis, however many of those there are to fill it - "(Added by Joe,
-/// from Focaccia, Pizza)", "(Added by Joe, in shopping list)".
+/// from Focaccia, Pizza)", "(Added by Joe, in groceries)".
 module Note =
     /// "Added by Joe", and nothing at all when there is nobody to name: a row
     /// made before rows remembered who made them, or one made by someone
@@ -47,13 +47,134 @@ module Note =
         | [] -> ""
         | parts -> "(" + String.concat ", " parts + ")"
 
-/// A shopping list is only a name for now: the client and the MCP tools
+/// A grocery list is only a name for now: the client and the MCP tools
 /// both add to the newest one, and create one named after today when the
 /// user has none. Names are free text and may repeat.
+///
+/// The app calls this "Groceries". The tables, the types and the MCP tools
+/// still call it the shopping list, which is what it was called when they
+/// were named; what the app now calls the "Shopping list" is `Purchase`.
 module ShoppingList =
-    let defaultName (date: DateTime) = sprintf "SL-%02d%02d" date.Month date.Day
+    let defaultName (date: DateTime) = sprintf "G-%02d%02d" date.Month date.Day
 
-/// A shopping-list row is shown as one line, "2 cups flour", but stored as
+/// The "Shopping list" page: links to things to buy, looked over at the end
+/// of the week. The server opens each link and fills in the name and price.
+module Purchase =
+    /// Waiting for the server to open the link. Writing this to a row is what
+    /// asks it to.
+    [<Literal>]
+    let Pending = "pending"
+
+    /// The page was read. There may still be no price (out of stock).
+    [<Literal>]
+    let Found = "found"
+
+    /// The page couldn't be opened, or didn't say what it was.
+    [<Literal>]
+    let Failed = "failed"
+
+    let listName (date: DateTime) = sprintf "SL-%02d%02d" date.Month date.Day
+
+    let private isDigit c = c >= '0' && c <= '9'
+
+    let private authority (url: string) =
+        let rest = url.Substring(url.IndexOf "://" + 3)
+        rest.Split([| '/'; '?'; '#' |]).[0]
+
+    /// "amazon.com", the shop a link goes to.
+    let host (url: string) =
+        let name = (authority url).Split(':').[0].ToLowerInvariant()
+        if name.StartsWith "www." then name.Substring 4 else name
+
+    /// The link in what was pasted: on its own, with or without the https://,
+    /// or inside the sentence a shop's own share button writes around it.
+    /// `None` when there isn't one.
+    let link (text: string) =
+        let hasScheme (word: string) =
+            let word = word.ToLowerInvariant()
+            word.StartsWith "https://" || word.StartsWith "http://"
+
+        let isLink (url: string) =
+            let sections = (authority url).Split(':').[0].Split('.')
+            let last = sections.[sections.Length - 1]
+
+            not ((authority url).Contains "@")
+            && sections.Length > 1
+            && sections |> Array.forall (fun s -> s <> "")
+            && last.Length > 1
+            && last |> Seq.forall (fun c -> not (isDigit c))
+
+        let words =
+            text.Split([| ' '; '\n'; '\r'; '\t' |]) |> Array.filter (fun w -> w <> "") |> List.ofArray
+
+        match words |> List.tryFind hasScheme, words with
+        | Some url, _ -> if isLink url then Some url else None
+        | None, [ word ] when isLink ("https://" + word) -> Some("https://" + word)
+        | _ -> None
+
+    /// What a row reads as: its name, or the link until there is one.
+    let label (name: string) (url: string) =
+        if name.Trim() <> "" then name.Trim()
+        elif url.Contains "://" then url.Substring(url.IndexOf "://" + 3)
+        else url
+
+    /// A price as typed ("$1,844.85", "12", "9,50"), in cents. A separator
+    /// with one or two digits after it is the decimal one.
+    let cents (text: string) : int64 option =
+        let kept = text |> String.filter (fun c -> isDigit c || c = '.' || c = ',')
+        let point = max (kept.LastIndexOf ".") (kept.LastIndexOf ",")
+        let digits (s: string) = s |> String.filter isDigit
+
+        let whole, fraction =
+            if point >= 0 && kept.Length - point - 1 <= 2 then
+                digits (kept.Substring(0, point)), digits (kept.Substring(point + 1))
+            else
+                digits kept, ""
+
+        if whole + fraction = "" || whole.Length > 12 then
+            None
+        else
+            Some(int64 ("0" + whole + fraction.PadRight(2, '0')))
+
+    /// A typed price as it is stored: "1844.85", or "" for no price.
+    let price (text: string) =
+        match cents text with
+        | Some c -> sprintf "%d.%02d" (c / 100L) (int (c % 100L))
+        | None -> ""
+
+    /// "$1,844.85". No currency is taken for dollars.
+    let money (currency: string) (cents: int64) =
+        let whole = string (cents / 100L)
+
+        let grouped =
+            whole
+            |> Seq.mapi (fun i c -> if i > 0 && (whole.Length - i) % 3 = 0 then "," + string c else string c)
+            |> String.concat ""
+
+        let symbol =
+            match currency with
+            | ""
+            | "USD" -> "$"
+            | "GBP" -> "£"
+            | "EUR" -> "€"
+            | code -> code + " "
+
+        symbol + grouped + sprintf ".%02d" (int (cents % 100L))
+
+    /// What a list comes to, from each row's price and currency: "$54.98", or
+    /// "$54.98 + £10.00" - there is no adding those up. Rows with no price add
+    /// nothing; the page says how many there are.
+    let total (rows: (string * string) list) =
+        rows
+        |> List.choose (fun (price, currency) ->
+            cents price |> Option.map (fun c -> (if currency = "" then "USD" else currency), c))
+        |> List.groupBy fst
+        |> List.map (fun (currency, rows) -> money currency (rows |> List.sumBy snd))
+        |> function
+            | [] -> money "" 0L
+            | sums -> String.concat " + " sums
+
+/// A grocery row is shown as one line, "2 cups flour", but stored as
 /// quantity, unit and name so a recipe's ingredients can be matched by name.
 module ShoppingItem =
     let text (quantity: string) (unit: string) (name: string) =
@@ -90,7 +211,7 @@ module ShoppingItem =
             |> List.map fst
             |> List.distinct
 
-/// A menu is a shopping list's twin for recipes: a name, and the recipes
+/// A menu is a grocery list's twin for recipes: a name, and the recipes
 /// added to it. Adding goes into the newest one, created on first use and
 /// named after today plus two random words ("M-0920-silly-fiddle") so two
 /// menus from the same day can be told apart; names may still repeat.
@@ -251,12 +372,12 @@ module Codec =
 /// that, and the key can write any table it likes. So the browser posts a
 /// section name here and the server writes the row - and because the names
 /// are this list and nothing else, the most a browser can cause is one more
-/// visit against one of eight pages. Totals only; nobody is identified.
+/// visit against one of these pages. Totals only; nobody is identified.
 module Usage =
     /// One per page. `recipe` covers every single recipe's page, since a chart
     /// with a line per recipe would be a list of recipes, not of usage.
     let sections =
-        [ "recipes"; "recipe"; "shopping-list"; "menu"; "settings"; "login"; "terms"; "privacy" ]
+        [ "recipes"; "recipe"; "groceries"; "menu"; "shopping-list"; "settings"; "login"; "terms"; "privacy" ]
 
     let isSection (name: string) = List.contains name sections
 
