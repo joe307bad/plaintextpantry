@@ -39,6 +39,11 @@ type Config =
       /// The tag every counter row carries, so a developer clicking around is
       /// not counted as traffic. The dashboard filters on `prod`.
       O11yEnv: string
+      /// Keys for canopyapi.co and serpapi.com, asked about an Amazon and a
+      /// Walmart link when the shop won't show this server the page. Empty is
+      /// off: see Product.lookUpService.
+      CanopyApiKey: string
+      SerpApiKey: string
       /// Local dev only (set by dev.sh): "user:password" of a Keycloak
       /// account that the login button signs in directly, so the /login page
       /// can be worked on without ever seeing Keycloak's. Never set in prod.
@@ -88,6 +93,8 @@ let load () =
       O11yEndpoint = (env "O11Y_ENDPOINT" "").TrimEnd '/'
       O11yApiKey = env "O11Y_API_KEY" ""
       O11yEnv = env "O11Y_ENV" "dev"
+      CanopyApiKey = env "CANOPY_API_KEY" ""
+      SerpApiKey = env "SERPAPI_API_KEY" ""
       DevAutoLogin =
         match (env "DEV_AUTO_LOGIN" "").Split(':', 2) with
         | [| user; password |] -> Some(user, password)

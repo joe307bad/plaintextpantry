@@ -150,6 +150,9 @@ services:
       O11Y_ENDPOINT: https://fastbreak-o11y.fly.dev
       O11Y_API_KEY: ${O11Y_API_KEY}
       O11Y_ENV: prod
+      # Links the shop itself won't answer for (app/src/Server/Product.fs).
+      CANOPY_API_KEY: ${CANOPY_API_KEY}
+      SERPAPI_API_KEY: ${SERPAPI_API_KEY}
     volumes:
       # Session-cookie keys. Without this they'd be inside the container and
       # every deploy would sign everyone out.

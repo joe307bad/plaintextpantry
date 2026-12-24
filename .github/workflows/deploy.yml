@@ -163,6 +163,21 @@ jobs:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      # Product lookup keys, from this repository's secrets into Parameter
+      # Store, where deploy.sh reads them. One that isn't set is left alone.
+      - name: Lookup keys
+        env:
+          CANOPY_API_KEY: ${{ secrets.CANOPY_API_KEY }}
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          SSM_PREFIX: ${{ needs.infra.outputs.ssm_prefix }}
+        run: |
+          for name in CANOPY_API_KEY SERPAPI_API_KEY; do
+            [ -n "${!name}" ] || { echo "$name: not set"; continue; }
+            aws ssm put-parameter --overwrite --type SecureString \
+              --name "$SSM_PREFIX/$name" --value "${!name}" >/dev/null
+            echo "$name: stored"
+          done
+
       # infra/deploy plus the config it shares with local dev.
       - name: Upload bundle
         run: |

@@ -2009,7 +2009,7 @@ let private privacyPage dispatch =
           Html.p
               "The recipes, menus and lists you create are stored on Plaintext Pantry's server so they can sync between your devices. They are also kept locally on each device you sign in from. Your content is not sent to third-party providers, and it is not used for anything other than serving it back to you."
           Html.p
-              "There is one exception. When you add a product link to your shopping list, Plaintext Pantry's server opens that link to read the product's name and price. The shop sees a request from the server for that page; it is not told who you are."
+              "There is one exception. When you add a product link to your shopping list, Plaintext Pantry's server opens that link to read the product's name and price. The shop sees a request from the server for that page; it is not told who you are. For an Amazon or Walmart link, the server may instead ask a product data service (Canopy or SerpApi), sending it only the shop's ID for the product."
           Html.p
               "If you connect an AI assistant through the MCP server, that assistant can read and change your recipes and lists on your behalf. What the assistant does with them is governed by its own provider's policy; you can revoke its access at any time."
           Html.p
@@ -3137,7 +3137,7 @@ let private newPurchaseRow (text: string) dispatch =
                                   // Not `url`: the browser would refuse the sentence a shop's
                                   // share button puts round its link, which `link` reads fine.
                                   prop.type' "text"
-                                  prop.placeholder "Paste an Amazon or product link"
+                                  prop.placeholder "Paste an Amazon, Walmart or other link"
                                   prop.ariaLabel "Paste an Amazon or product link"
                                   prop.autoComplete "off"
                                   prop.autoCapitalize.off

@@ -419,6 +419,63 @@ let purchaseUrl (connectionString: string) (id: string) : Task<string option> =
         return found |> Option.ofObj |> Option.map string
     }
 
+/// What is remembered of a product, and how long ago it was looked up.
+type CachedProduct =
+    { Name: string
+      Price: string option
+      Currency: string option
+      Age: TimeSpan }
+
+let cachedProduct (connectionString: string) (shop: string) (product: string) : Task<CachedProduct option> =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+
+        use cmd =
+            new NpgsqlCommand(
+                "SELECT name, price, currency, now() - fetched_at FROM shop_products WHERE shop = @s AND product = @i",
+                conn
+            )
+
+        param cmd "s" (Some shop)
+        param cmd "i" (Some product)
+        use! reader = cmd.ExecuteReaderAsync()
+        let! found = reader.ReadAsync()
+        let text i = if reader.IsDBNull i then None else Some(reader.GetString i)
+
+        return
+            if found then
+                Some
+                    { Name = reader.GetString 0
+                      Price = text 1
+                      Currency = text 2
+                      Age = reader.GetFieldValue<TimeSpan> 3 }
+            else
+                None
+    }
+
+let cacheProduct (connectionString: string) (shop: string) (product: string) (name: string) (price: string option) (currency: string option) : Task =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+
+        use cmd =
+            new NpgsqlCommand(
+                "INSERT INTO shop_products (shop, product, name, price, currency) VALUES (@s, @i, @n, @p::text, @c::text) "
+                + "ON CONFLICT (shop, product) DO UPDATE SET name = EXCLUDED.name, price = EXCLUDED.price, "
+                + "currency = EXCLUDED.currency, fetched_at = now()",
+                conn
+            )
+
+        param cmd "s" (Some shop)
+        param cmd "i" (Some product)
+        param cmd "n" (Some name)
+        param cmd "p" price
+        param cmd "c" currency
+        let! _ = cmd.ExecuteNonQueryAsync()
+        ()
+    }
+
 /// Writes down what a link turned out to be. A name already there stays - it
 /// is one somebody typed, or one looked up before - and a price is only
 /// replaced by another price.

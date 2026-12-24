@@ -165,6 +165,10 @@ let private metaTags (html: string) =
 let read (host: string) (html: string) : Product =
     if Regex.IsMatch(host, @"(^|\.)amazon\.[a-z.]+$", RegexOptions.IgnoreCase) then
         amazon html
+    // A page there about a product says so in JSON-LD. The title of one that
+    // doesn't is "Robot or human?", which is nothing to put on a list.
+    elif Regex.IsMatch(host, @"(^|\.)walmart\.com$", RegexOptions.IgnoreCase) then
+        jsonLd html
     else
         let ld = jsonLd html
         let meta = metaTags html
@@ -176,6 +180,117 @@ let read (host: string) (html: string) : Product =
         { Name = ld.Name |> Option.orElse meta.Name
           Price = priced.Price
           Currency = priced.Currency }
+
+// ---------------------------------------------------------------------------
+// The shops' own ids
+// ---------------------------------------------------------------------------
+
+/// A product as its shop files it. Every link to one carries this, however
+/// long the rest of the link is.
+type ProductId =
+    /// The marketplace by Canopy's name for it ("US"), and the ASIN.
+    | Amazon of marketplace: string * asin: string
+    | Walmart of item: string
+
+/// What a product is remembered under: the shop, and the id within it.
+let key (id: ProductId) =
+    match id with
+    | Amazon(marketplace, asin) -> "amazon." + marketplace, asin
+    | Walmart item -> "walmart", item
+
+let private onWalmart (host: string) =
+    Regex.IsMatch(host, @"(^|\.)walmart\.com$", RegexOptions.IgnoreCase)
+
+/// Where a link was going. Walmart answers a server it doesn't like with a
+/// redirect to /blocked, the page that was asked for tucked into it in base64.
+let rec private destination (url: string) : Uri option =
+    match Uri.TryCreate(url, UriKind.Absolute) with
+    | true, uri when onWalmart uri.Host && uri.AbsolutePath = "/blocked" ->
+        let path = Regex.Match(uri.Query, "[?&]url=([^&]+)").Groups.[1].Value
+
+        try
+            let path = Uri.UnescapeDataString path |> Convert.FromBase64String |> Encoding.UTF8.GetString
+
+            match Uri.TryCreate(Uri "https://www.walmart.com/", path) with
+            | true, uri when uri.AbsolutePath <> "/blocked" -> destination uri.AbsoluteUri
+            | _ -> None
+        with :? FormatException ->
+            None
+    | true, uri -> Some uri
+    | _ -> None
+
+/// The id in a link. `None` for any other shop, for an Amazon marketplace
+/// Canopy doesn't cover, and for a short link (a.co, walmrt.us), which has to
+/// be followed to find out.
+let productId (url: string) : ProductId option =
+    match destination url with
+    | None -> None
+    | Some uri when onWalmart uri.Host ->
+        let item = Regex.Match(uri.AbsolutePath, @"^/ip/(?:.*/)?(\d+)/?$")
+        if item.Success then Some(Walmart item.Groups.[1].Value) else None
+    | Some uri ->
+        let shop = Regex.Match(uri.Host, @"(?:^|\.)amazon\.([a-z.]+)$", RegexOptions.IgnoreCase)
+
+        let asin =
+            Regex.Match(uri.AbsolutePath, @"/(?:dp|gp/product|gp/aw/d|product)/([A-Z0-9]{10})(?:/|$)", RegexOptions.IgnoreCase)
+
+        let marketplace =
+            match shop.Groups.[1].Value.ToLowerInvariant() with
+            | "com" -> Some "US"
+            | "co.uk" -> Some "UK"
+            | "co.jp" -> Some "JP"
+            | "com.au" -> Some "AU"
+            | "com.mx" -> Some "MX"
+            | "com.br" -> Some "BR"
+            | "com.be" -> Some "BE"
+            | "ca" | "de" | "fr" | "it" | "es" | "in" | "pl" | "ae" | "sg" | "nl" | "se" as country ->
+                Some(country.ToUpperInvariant())
+            | _ -> None
+
+        match marketplace with
+        | Some marketplace when asin.Success -> Some(Amazon(marketplace, asin.Groups.[1].Value.ToUpperInvariant()))
+        | _ -> None
+
+/// The name in a Walmart link, "/ip/Great-Value-Whole-Milk/10450114": not much,
+/// but it needs nobody's permission to read.
+let nameInLink (url: string) : string option =
+    destination url
+    |> Option.filter (fun uri -> onWalmart uri.Host)
+    |> Option.bind (fun uri ->
+        let slug = Regex.Match(uri.AbsolutePath, @"^/ip/([^/]+)/\d+/?$")
+        if slug.Success then text ((Uri.UnescapeDataString slug.Groups.[1].Value).Replace('-', ' ')) else None)
+
+/// A product out of a lookup service's JSON: the object at `path`, whose price
+/// is an object called `priceName` - or missing, when there is none.
+let private readService (path: string list) (priceName: string) (amountName: string) (json: string) : Product option =
+    try
+        use doc = JsonDocument.Parse json
+
+        let into (e: JsonElement) (name: string) =
+            if e.ValueKind <> JsonValueKind.Object then
+                None
+            else
+                match e.TryGetProperty name with
+                | true, v when v.ValueKind = JsonValueKind.Object -> Some v
+                | _ -> None
+
+        path
+        |> List.fold (fun e name -> e |> Option.bind (fun e -> into e name)) (Some doc.RootElement)
+        |> Option.bind (fun product ->
+            property "title" product
+            |> Option.bind text
+            |> Option.map (fun title ->
+                let cost = into product priceName
+                let amount = cost |> Option.bind (property amountName) |> Option.bind price
+
+                { Name = Some title
+                  Price = amount
+                  Currency = if amount.IsSome then cost |> Option.bind (property "currency") |> Option.bind currency else None }))
+    with :? JsonException ->
+        None
+
+let readCanopy = readService [ "data"; "amazonProduct" ] "price" "value"
+let readSerpApi = readService [ "product_result" ] "price_map" "price"
 
 // ---------------------------------------------------------------------------
 // Opening it
@@ -283,9 +398,9 @@ let private readPage (response: HttpResponseMessage) (cancel: CancellationToken)
 /// How many pages are open at once, across everybody.
 let private turns = new SemaphoreSlim(4)
 
-/// The product a link points at; `None` when the page couldn't be opened or
-/// didn't say. Never throws.
-let lookUp (url: string) : Task<Product option> =
+/// One GET, in turn: where it ended up after redirects, and the body if it
+/// was a success. `None` when nothing answered. Never throws.
+let private get (url: string) (headers: (string * string) list) : Task<(Uri * string option) option> =
     task {
         do! turns.WaitAsync()
 
@@ -295,19 +410,75 @@ let lookUp (url: string) : Task<Product option> =
                 | true, uri when uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps ->
                     // HttpClient's own timeout stops at the headers.
                     use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
-                    use! response = http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                    use request = new HttpRequestMessage(HttpMethod.Get, uri)
+
+                    for name, value in headers do
+                        request.Headers.TryAddWithoutValidation(name, value) |> ignore
+
+                    use! response = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                    let landed = response.RequestMessage.RequestUri
 
                     if response.IsSuccessStatusCode then
-                        let! html = readPage response timeout.Token
-                        let product = read response.RequestMessage.RequestUri.Host html
-                        return (if product.Name.IsNone && product.Price.IsNone then None else Some product)
+                        let! body = readPage response timeout.Token
+                        return Some(landed, Some body)
                     else
-                        eprintfn "product: %s answered %d" uri.Host (int response.StatusCode)
-                        return None
+                        eprintfn "product: %s answered %d" landed.Host (int response.StatusCode)
+                        return Some(landed, None)
                 | _ -> return None
             with e ->
                 eprintfn "product: lookup failed: %s" e.Message
                 return None
         finally
             turns.Release() |> ignore
+    }
+
+/// The product a link points at, `None` when the page couldn't be opened or
+/// didn't say, and the address it led to - which is how a short link's Amazon
+/// id is found, even when Amazon then wouldn't show the page.
+let lookUp (url: string) : Task<Product option * string> =
+    task {
+        match! get url [] with
+        | None -> return None, url
+        | Some(landed, None) -> return None, landed.AbsoluteUri
+        | Some(landed, Some html) ->
+            let product = read landed.Host html
+
+            if product.Name.IsNone && product.Price.IsNone then
+                eprintfn "product: %s sent a page with no product on it (a robot check?)" landed.Host
+                return None, landed.AbsoluteUri
+            else
+                return Some product, landed.AbsoluteUri
+    }
+
+/// The same product from a service that sells lookups, for the shops that turn
+/// servers away: Amazon does it to the big clouds, this one's included, and
+/// Walmart to everybody. Canopy (canopyapi.co) knows Amazon, SerpApi
+/// (serpapi.com) Walmart. All either is told is the product's id.
+let lookUpService (canopyKey: string) (serpApiKey: string) (id: ProductId) : Task<Product option> =
+    task {
+        let request =
+            match id with
+            | Amazon(marketplace, asin) when canopyKey <> "" ->
+                Some(
+                    $"https://rest.canopyapi.co/api/amazon/product?asin={asin}&domain={marketplace}",
+                    [ "API-KEY", canopyKey; "Accept", "application/json" ],
+                    readCanopy
+                )
+            | Walmart item when serpApiKey <> "" ->
+                Some(
+                    $"https://serpapi.com/search.json?engine=walmart_product&product_id={item}&api_key={Uri.EscapeDataString serpApiKey}",
+                    [ "Accept", "application/json" ],
+                    readSerpApi
+                )
+            | _ -> None
+
+        match request with
+        | None -> return None
+        | Some(url, headers, read) ->
+            match! get url headers with
+            | Some(_, Some json) ->
+                let product = read json
+                if product.IsNone then eprintfn "product: the service had nothing on %A" id
+                return product
+            | _ -> return None
     }

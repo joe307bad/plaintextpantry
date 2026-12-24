@@ -188,3 +188,15 @@ CREATE TABLE IF NOT EXISTS purchases (
 CREATE INDEX IF NOT EXISTS purchase_lists_pantry_id ON purchase_lists (pantry_id);
 CREATE INDEX IF NOT EXISTS purchases_pantry_id ON purchases (pantry_id);
 CREATE INDEX IF NOT EXISTS purchases_list_id ON purchases (list_id);
+
+-- Amazon and Walmart products already looked up, so a link to one is not a
+-- request to the shop every time. The server's own: belongs to no pantry, never synced.
+CREATE TABLE IF NOT EXISTS shop_products (
+    shop        text NOT NULL,
+    product     text NOT NULL,
+    name        text NOT NULL,
+    price       text,
+    currency    text,
+    fetched_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (shop, product)
+);

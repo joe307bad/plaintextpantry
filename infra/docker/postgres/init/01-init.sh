@@ -100,6 +100,18 @@ CREATE TABLE purchases (
     created_at  timestamptz NOT NULL DEFAULT now()
 );
 
+-- Amazon and Walmart products already looked up, so a link to one is not a
+-- request to the shop every time. The server's own: belongs to no pantry, never synced.
+CREATE TABLE shop_products (
+    shop        text NOT NULL,
+    product     text NOT NULL,
+    name        text NOT NULL,
+    price       text,
+    currency    text,
+    fetched_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (shop, product)
+);
+
 -- A menu is a grocery list's twin for recipes: a name, plus one
 -- menu_recipes row per recipe added (the same recipe may be added twice).
 -- No foreign keys, like the rest of the schema: rows arrive from the sync

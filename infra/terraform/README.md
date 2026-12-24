@@ -100,6 +100,21 @@ that user directly (`DEV_AUTO_LOGIN`), so `/login` is still there to work on.
    Without the key the server counts nothing, quietly. Terraform does not
    reserve this one - see the note in `secrets.tf` for why.
 
+7. **Product links** (optional). Amazon turns away servers in AWS and Walmart
+   turns away nearly any, so the shopping list can ask a lookup service
+   instead: [Canopy](https://www.canopyapi.co) for Amazon,
+   [SerpApi](https://serpapi.com) for Walmart. Set their keys as repository
+   secrets; the workflow copies them into Parameter Store:
+
+   ```sh
+   gh secret set CANOPY_API_KEY
+   gh secret set SERPAPI_API_KEY
+   gh workflow run deploy.yml
+   ```
+
+   Without one, a link its shop won't show the server is priced by hand. Each
+   product is looked up at most once a day unless somebody asks again.
+
 Commit the `.terraform.lock.hcl` files (already present) so CI and local
 runs use the same provider builds.
 

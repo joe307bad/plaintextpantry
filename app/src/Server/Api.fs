@@ -53,6 +53,66 @@ let private counted (ops: CrudOp list) =
     |> List.countBy (fun op -> op.Table, action op)
     |> List.map (fun ((table, action), count) -> table, action, count)
 
+/// What a link is a link to. Amazon and Walmart products are remembered, by
+/// id, so the same one pasted twice - by anybody, however the link is dressed up - is
+/// looked up once a day; "Look up" on the page (`again`) is somebody wanting a
+/// newer price, and settles only for one from the last few minutes.
+///
+/// The page itself comes first, being free. When the shop won't show it, a
+/// service that sells lookups is asked if there is a key for one; failing
+/// everything an old price beats none, and a name off the link beats nothing.
+let private product (config: Config) (again: bool) (url: string) =
+    task {
+        let cs = config.ConnectionString
+
+        let recall (id: Product.ProductId option) =
+            task {
+                match id with
+                | Some id -> return! Product.key id ||> Db.cachedProduct cs
+                | None -> return None
+            }
+
+        let remembered (p: Db.CachedProduct) : Product.Product =
+            { Name = Some p.Name; Price = p.Price; Currency = p.Currency }
+
+        let maxAge = if again then TimeSpan.FromMinutes 10. else TimeSpan.FromHours 24.
+        let isFresh (p: Db.CachedProduct) = p.Price.IsSome && p.Age < maxAge
+
+        let! cached = recall (Product.productId url)
+
+        match cached with
+        | Some p when isFresh p -> return Some(remembered p)
+        | _ ->
+            let! page, landed = Product.lookUp url
+            // A short link only says which product once it has been followed.
+            let id = Product.productId url |> Option.orElse (Product.productId landed)
+            let! cached = recall id
+
+            let! found =
+                task {
+                    match page, cached, id with
+                    | Some p, _, _ -> return Some p
+                    | None, Some p, _ when isFresh p -> return None
+                    | None, _, Some id -> return! Product.lookUpService config.CanopyApiKey config.SerpApiKey id
+                    | _ -> return None
+                }
+
+            match found, id with
+            | Some { Name = Some name; Price = price; Currency = currency }, Some id ->
+                let shop, product = Product.key id
+                do! Db.cacheProduct cs shop product name price currency
+            | _ -> ()
+
+            return
+                found
+                |> Option.orElse (cached |> Option.map remembered)
+                |> Option.orElse (
+                    Product.nameInLink url
+                    |> Option.orElse (Product.nameInLink landed)
+                    |> Option.map (fun name -> { Name = Some name; Price = None; Currency = None })
+                )
+    }
+
 /// Opens the product pages an upload asked about and writes down the name and
 /// price each one gives. A row asks by arriving with - or being set back to -
 /// `Purchase.Pending`, so a link pasted with no signal is looked up when the
@@ -65,16 +125,17 @@ let private lookUpPurchases (config: Config) (applied: CrudOp list) =
         applied
         |> List.filter (fun op ->
             op.Table = "purchases" && op.Op <> "DELETE" && op.Data.TryFind "status" = Some(Some Purchase.Pending))
-        |> List.map (fun op -> op.Id)
-        |> List.distinct
+        // A row that is new, as against one being asked about again.
+        |> List.map (fun op -> op.Id, op.Op = "PATCH")
+        |> List.distinctBy fst
 
-    for id in asked do
+    for id, again in asked do
         task {
             try
                 match! Db.purchaseUrl config.ConnectionString id with
                 | None -> ()
                 | Some url ->
-                    match! Product.lookUp url with
+                    match! product config again url with
                     | Some p ->
                         do! Db.fillPurchase config.ConnectionString id Purchase.Found p.Name p.Price p.Currency
                     | None -> do! Db.fillPurchase config.ConnectionString id Purchase.Failed None None None

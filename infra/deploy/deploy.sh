@@ -32,6 +32,13 @@ AUTH_GOOGLE_SECRET=$(ssm AUTH_GOOGLE_SECRET); [ "$AUTH_GOOGLE_SECRET" = unset ] 
 # says nothing about it.
 O11Y_API_KEY=$(ssm O11Y_API_KEY 2>/dev/null || echo unset)
 [ "$O11Y_API_KEY" = unset ] && O11Y_API_KEY=""
+# Keys for canopyapi.co (Amazon) and serpapi.com (Walmart), asked about links
+# the shop won't show the server; the same arrangement. The workflow writes
+# them from GitHub secrets. Missing: those are filled in by hand.
+CANOPY_API_KEY=$(ssm CANOPY_API_KEY 2>/dev/null || echo unset)
+[ "$CANOPY_API_KEY" = unset ] && CANOPY_API_KEY=""
+SERPAPI_API_KEY=$(ssm SERPAPI_API_KEY 2>/dev/null || echo unset)
+[ "$SERPAPI_API_KEY" = unset ] && SERPAPI_API_KEY=""
 
 # Bind-mounted config isn't part of compose's change detection; hashing it
 # into an env var is (see docker-compose.yml).
@@ -53,6 +60,8 @@ POWERSYNC_JWT_SECRET_B64=$POWERSYNC_JWT_SECRET_B64
 KEYCLOAK_ADMIN_PASSWORD=$KEYCLOAK_ADMIN_PASSWORD
 KEYCLOAK_CLIENT_SECRET=$KEYCLOAK_CLIENT_SECRET
 O11Y_API_KEY=$O11Y_API_KEY
+CANOPY_API_KEY=$CANOPY_API_KEY
+SERPAPI_API_KEY=$SERPAPI_API_KEY
 CADDY_CONFIG_HASH=$CADDY_CONFIG_HASH
 POWERSYNC_CONFIG_HASH=$POWERSYNC_CONFIG_HASH
 KEYCLOAK_CONFIG_HASH=$KEYCLOAK_CONFIG_HASH
@@ -109,6 +118,17 @@ docker compose exec -T web wget -qO- http://keycloak:8080/realms/plaintextpantry
   | grep -q '"issuer"' && echo "keycloak: ok"
 docker compose exec -T web wget -qO- http://powersync:8080/probes/liveness >/dev/null \
   && echo "powersync: ok"
+
+# One real lookup from this address (it spends one request). Said, not
+# enforced: a service having a bad day is no reason to fail a deploy.
+if [ -n "$CANOPY_API_KEY" ]; then
+  if printf 'API-KEY: %s\n' "$CANOPY_API_KEY" \
+    | curl -s -m 25 -H @- 'https://rest.canopyapi.co/api/amazon/product?asin=B00004OCNS&domain=US' \
+    | grep -q '"title"'; then echo "amazon lookup: ok"; else echo "amazon lookup: FAILED"; fi
+else
+  echo "amazon lookup: no key"
+fi
+[ -n "$SERPAPI_API_KEY" ] && echo "walmart lookup: key set" || echo "walmart lookup: no key"
 
 echo "==> prune old images"
 docker image prune -af --filter "until=24h" >/dev/null || true

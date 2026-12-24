@@ -88,6 +88,67 @@ let ``addresses out there are`` (address: string) =
 [<InlineData("not a link")>]
 let ``a link into the network is not opened`` (url: string) =
     task {
-        let! product = Product.lookUp url
+        let! product, _ = Product.lookUp url
         Assert.Equal(None, product)
     }
+
+[<Theory>]
+[<InlineData("https://www.amazon.com/dp/B00004OCNS", "amazon.US B00004OCNS")>]
+[<InlineData("https://www.amazon.com/OXO-Whisk/dp/B00004OCNS/ref=sr_1_1?crid=x", "amazon.US B00004OCNS")>]
+[<InlineData("https://amazon.com/gp/aw/d/b00004ocns?psc=1", "amazon.US B00004OCNS")>]
+[<InlineData("https://www.amazon.com:443/gp/product/0735211299", "amazon.US 0735211299")>]
+[<InlineData("https://www.amazon.co.uk/dp/B00004OCNS", "amazon.UK B00004OCNS")>]
+[<InlineData("https://smile.amazon.de/dp/B00004OCNS", "amazon.DE B00004OCNS")>]
+[<InlineData("https://www.walmart.com/ip/Great-Value-Milk/10450114?from=/search", "walmart 10450114")>]
+[<InlineData("https://walmart.com/ip/10450114", "walmart 10450114")>]
+[<InlineData("https://www.walmart.com/blocked?url=L2lwLzQ0MzkxNjA1&uuid=1&g=b", "walmart 44391605")>]
+[<InlineData("https://www.walmart.com/blocked?url=!!", "")>]
+[<InlineData("https://www.walmart.com/browse/food", "")>]
+[<InlineData("https://walmrt.us/3abc", "")>]
+[<InlineData("https://a.co/d/abc123", "")>]
+[<InlineData("https://www.amazon.com/s?k=whisk", "")>]
+[<InlineData("https://notamazon.com/dp/B00004OCNS", "")>]
+[<InlineData("https://amazon.com.evil.example/dp/B00004OCNS", "")>]
+let ``the id in a link`` (url: string, expected: string) =
+    let found = Product.productId url |> Option.map (fun id -> let shop, product = Product.key id in $"{shop} {product}")
+    Assert.Equal(expected, defaultArg found "")
+
+[<Fact>]
+let ``canopy: a product, priced and not`` () =
+    """{"data":{"amazonProduct":{"title":"Whisk","price":{"symbol":"$","value":10,"currency":"USD","display":"$10.00"}}}}"""
+    |> Product.readCanopy
+    |> Option.get
+    |> is (Some "Whisk") (Some "10.00") (Some "USD")
+
+    """{"data":{"amazonProduct":{"title":"Whisk","price":null}}}"""
+    |> Product.readCanopy
+    |> Option.get
+    |> is (Some "Whisk") None None
+
+[<Theory>]
+[<InlineData("""{"data":{"amazonProduct":null},"errors":[{"message":"x"}]}""")>]
+[<InlineData("""{"data":null}""")>]
+[<InlineData("[]")>]
+[<InlineData("<html>")>]
+let ``canopy: anything else is nothing`` (json: string) =
+    Assert.Equal(None, Product.readCanopy json)
+
+[<Fact>]
+let ``walmart: a robot check is not a product`` () =
+    "<title>Robot or human?</title>" |> Product.read "www.walmart.com" |> is None None None
+
+[<Fact>]
+let ``walmart: the name in the link`` () =
+    Assert.Equal(Some "Great Value Milk 128 fl oz", Product.nameInLink "https://www.walmart.com/ip/Great-Value-Milk-128-fl-oz/10450114?x=1")
+    Assert.Equal(None, Product.nameInLink "https://www.walmart.com/ip/10450114")
+    Assert.Equal(None, Product.nameInLink "https://shop.example/ip/Mug/1")
+
+[<Fact>]
+let ``serpapi: a walmart product, priced and not`` () =
+    """{"product_result":{"title":"Tajin","price_map":{"unit_price":0.498,"price":6.97,"currency":"USD"}}}"""
+    |> Product.readSerpApi
+    |> Option.get
+    |> is (Some "Tajin") (Some "6.97") (Some "USD")
+
+    """{"product_result":{"title":"Tajin","in_stock":false}}""" |> Product.readSerpApi |> Option.get |> is (Some "Tajin") None None
+    Assert.Equal(None, Product.readSerpApi """{"error":"Invalid API key."}""")
