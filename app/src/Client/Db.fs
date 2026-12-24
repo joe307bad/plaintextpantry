@@ -32,6 +32,15 @@ type AisleRow =
       item: string
       aisle: string }
 
+/// Row shape of the local `aisle_fixes` table: an aisle typed in by hand. No
+/// lookup touches these, and they win over `aisles`.
+type AisleFix =
+    { id: string
+      pantry_id: string
+      store_id: string
+      item: string
+      aisle: string }
+
 /// Row shape of the local `pantry_members` table: one row per person in a
 /// pantry, the owner included. `status` is `Shared.Pantry.Pending` until the
 /// owner approves it. `email` and `name` are written by that person's own
@@ -314,6 +323,13 @@ let db =
             "walmart_address", column.text ]
           "aisles",
           [ "pantry_id", column.text; "store_id", column.text; "item", column.text; "aisle", column.text ]
+          "aisle_fixes",
+          [ "pantry_id", column.text
+            "user_id", column.text
+            "store_id", column.text
+            "item", column.text
+            "aisle", column.text
+            "created_at", column.text ]
           "pantry_members",
           [ "pantry_id", column.text
             "user_id", column.text
@@ -1225,6 +1241,40 @@ let watchAisles (onChange: AisleRow list -> unit) =
             member _.onData(rows) = onChange (List.ofArray rows)
             member _.onError(err) = JS.console.error ("watch aisles", err) }
     |> ignore
+
+/// Live aisles set by hand, oldest first, so the newest of two has the last
+/// word.
+let watchAisleFixes (onChange: AisleFix list -> unit) =
+    let query =
+        db.query<AisleFix>
+            {| sql = "SELECT id, pantry_id, store_id, item, aisle FROM aisle_fixes ORDER BY created_at, id"
+               parameters = [||] |}
+
+    query.watch().registerListener
+        { new WatchedQueryListener<AisleFix> with
+            member _.onData(rows) = onChange (List.ofArray rows)
+            member _.onError(err) = JS.console.error ("watch aisle fixes", err) }
+    |> ignore
+
+/// Sets a thing's aisle by hand; "" takes that back, leaving whatever was
+/// looked up. In place of an earlier one, not alongside it.
+let setAisle (fix: AisleFix) (userId: string) =
+    promise {
+        let! _ =
+            db.execute (
+                "DELETE FROM aisle_fixes WHERE pantry_id = ? AND store_id = ? AND item = ?",
+                [| fix.pantry_id; fix.store_id; fix.item |]
+            )
+
+        if fix.aisle <> "" then
+            let! _ =
+                db.execute (
+                    "INSERT INTO aisle_fixes (id, pantry_id, user_id, store_id, item, aisle, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [| fix.id; fix.pantry_id; userId; fix.store_id; fix.item; fix.aisle; nowIso () |]
+                )
+
+            ()
+    }
 
 /// Walmarts near a ZIP code, or by address. Needs a connection, unlike nearly
 /// everything else.

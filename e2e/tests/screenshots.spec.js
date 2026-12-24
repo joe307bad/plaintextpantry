@@ -173,6 +173,35 @@ test('home Walmart: aisles, change, remove', async ({ page }) => {
   await page.getByLabel('Group by aisle').uncheck();
   await expect(headings).toHaveCount(0);
 
+  // Correcting one: tap it, or from behind a row that shows none.
+  await page.getByRole('button', { name: 'Change aisle A13 for baby potatoes' }).click();
+  const field = page.getByLabel('Aisle for baby potatoes');
+  await expect(field).toBeFocused();
+  await field.fill('ap 7');
+  await field.press('Enter');
+  await expect(page.getByRole('button', { name: 'Change aisle AP7 for baby potatoes' })).toBeVisible();
+  const thighs = page.locator('li', { hasText: '6 chicken thighs' });
+  const at = await thighs.getByText('6 chicken thighs').boundingBox();
+  await page.mouse.move(at.x + 120, at.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(at.x - 30, at.y + 8, { steps: 8 });
+  await page.mouse.up();
+  await thighs.getByRole('button', { name: 'Aisle', exact: true }).click();
+  await expect(page.getByLabel('Aisle for chicken thighs')).toBeFocused();
+  await page.getByLabel('Aisle for chicken thighs').fill('f1');
+  await page.getByRole('heading', { name: /^G-/ }).click();
+  await expect(page.getByRole('button', { name: 'Change aisle F1 for chicken thighs' })).toBeVisible();
+  // Kept over a reload; emptied, it is the store's again; Escape changes nothing.
+  await page.reload();
+  await page.getByRole('button', { name: 'Change aisle AP7 for baby potatoes' }).click();
+  await field.fill('');
+  await field.press('Enter');
+  const potato = page.getByRole('button', { name: 'Change aisle A13 for baby potatoes' });
+  await potato.click();
+  await field.fill('zz');
+  await field.press('Escape');
+  await expect(potato).toBeVisible();
+
   await page.goto(`/recipe/${featuredRecipeId}`);
   await expect(page.locator('[aria-label="Aisle A9"]')).toBeVisible();
   await expect(page.getByText('not looked up').first()).toBeVisible();
@@ -189,6 +218,12 @@ test('home Walmart: aisles, change, remove', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Retry missing' })).toBeEnabled();
   expect(asked).toContain('olive oil');
   expect(asked).not.toContain('bread flour');
+
+  // One set by hand where nothing was found, without leaving the recipe.
+  await page.getByRole('button', { name: 'Set the aisle for olive oil' }).click();
+  await page.getByLabel('Aisle for olive oil').fill('a14');
+  await page.getByLabel('Aisle for olive oil').press('Enter');
+  await expect(page.getByRole('button', { name: 'Change aisle A14 for olive oil' })).toBeVisible();
 
   await page.goto('/settings');
   await expect(page.getByText('100 Main St, Springfield')).toBeVisible();

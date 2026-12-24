@@ -56,6 +56,12 @@ let private tables =
             "status", "text"
             "done", "integer"
             "created_at", "timestamptz" ]
+          "aisle_fixes",
+          [ "pantry_id", "uuid"
+            "store_id", "text"
+            "item", "text"
+            "aisle", "text"
+            "created_at", "timestamptz" ]
           "menus",
           [ "pantry_id", "uuid"; "name", "text"; "created_at", "timestamptz"; "archived_at", "timestamptz" ]
           "menu_recipes",
@@ -633,7 +639,9 @@ let itemsWithoutAisles (connectionString: string) (pantry: Guid) : Task<string *
 
             use known =
                 new NpgsqlCommand(
-                    $"SELECT item FROM aisles WHERE pantry_id = @p AND store_id = @s AND looked_up_at > now() - interval '{aisleLasts}'",
+                    $"SELECT item FROM aisles WHERE pantry_id = @p AND store_id = @s AND looked_up_at > now() - interval '{aisleLasts}' "
+                    // Somebody has said where it is: nothing to pay for.
+                    + "UNION SELECT item FROM aisle_fixes WHERE pantry_id = @p AND store_id = @s",
                     conn
                 )
 

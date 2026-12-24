@@ -140,6 +140,8 @@ type Synced =
       PurchaseLists: PurchaseList list
       Purchases: Purchase list
       Aisles: AisleRow list
+      /// Aisles set by hand, which win over those.
+      AisleFixes: AisleFix list
       Menus: Menu list
       MenuRecipes: MenuRecipe list
       MenuSides: MenuSide list
@@ -162,8 +164,12 @@ type Model =
       Purchases: Purchase list
       /// Where each grocery is kept, at whichever stores have been the home one.
       Aisles: AisleRow list
+      /// Aisles set by hand, which win over those.
+      AisleFixes: AisleFix list
       /// Whether groceries are under their aisles, and which aisles are shut.
       AisleView: Db.AisleView
+      /// An aisle being typed over: which row it is on, and the text so far.
+      EditingAisle: (string * string) option
       /// Aisles asked for from a recipe since the app opened, by store and
       /// `Aisle.key`.
       AisleLookups: Map<string * string, AisleLookup>
@@ -295,6 +301,12 @@ type Msg =
     | PurchaseListsChanged of PurchaseList list
     | PurchasesChanged of Purchase list
     | AislesChanged of AisleRow list
+    | AisleFixesChanged of AisleFix list
+    /// `row` is the grocery's id, or the ingredient's name on a recipe.
+    | StartEditAisle of row: string * aisle: string
+    | EditAisleChanged of string
+    | SaveEditAisle of item: string
+    | CancelEditAisle
     | ToggleGroupByAisle
     /// Shuts or opens the aisle with these items in it.
     | FoldAisle of itemIds: string list * folded: bool
@@ -515,6 +527,7 @@ let private startSync () =
           Cmd.ofEffect (fun dispatch -> Db.watchPurchaseLists (PurchaseListsChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchPurchases (PurchasesChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchAisles (AislesChanged >> dispatch))
+          Cmd.ofEffect (fun dispatch -> Db.watchAisleFixes (AisleFixesChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchMenus (MenusChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchMenuRecipes (MenuRecipesChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchMenuSides (MenuSidesChanged >> dispatch))
@@ -556,6 +569,8 @@ let init () =
       PurchaseLists = []
       Purchases = []
       Aisles = []
+      AisleFixes = []
+      EditingAisle = None
       AisleView = Db.AisleView.load ()
       AisleLookups = Map.empty
       StoreSearch = None
@@ -601,6 +616,7 @@ let init () =
           PurchaseLists = []
           Purchases = []
           Aisles = []
+          AisleFixes = []
           Menus = []
           MenuRecipes = []
           MenuSides = []
@@ -746,6 +762,7 @@ let private refresh (model: Model) =
             refilled (fun (l: PurchaseList) -> l.id) (fun l -> l.pantry_id) pantry model.PurchaseLists synced.PurchaseLists
         Purchases = refilled (fun (p: Purchase) -> p.id) (fun p -> p.pantry_id) pantry model.Purchases synced.Purchases
         Aisles = inPantry pantry (fun (a: AisleRow) -> a.pantry_id) synced.Aisles
+        AisleFixes = inPantry pantry (fun (a: AisleFix) -> a.pantry_id) synced.AisleFixes
         Menus = refilled (fun (m: Menu) -> m.id) (fun m -> m.pantry_id) pantry model.Menus synced.Menus
         MenuRecipes =
             refilled (fun (e: MenuRecipe) -> e.id) (fun e -> e.pantry_id) pantry model.MenuRecipes synced.MenuRecipes
@@ -945,11 +962,17 @@ let private homeAisles (model: Model) =
             |> Map.ofList
 
         // One just found here needn't wait to sync down.
-        (synced, model.AisleLookups)
-        ||> Map.fold (fun all (store, item) lookup ->
-            match lookup with
-            | Looked { Aisle = aisle } when aisle <> "" && store = pantry.walmart_store -> Map.add item aisle all
-            | _ -> all)
+        let found =
+            (synced, model.AisleLookups)
+            ||> Map.fold (fun all (store, item) lookup ->
+                match lookup with
+                | Looked { Aisle = aisle } when aisle <> "" && store = pantry.walmart_store -> Map.add item aisle all
+                | _ -> all)
+
+        // Last, so that nothing looked up ever covers one set by hand.
+        model.AisleFixes
+        |> List.filter (fun f -> f.store_id = pantry.walmart_store)
+        |> List.fold (fun all f -> Map.add f.item f.aisle all) found
     | _ -> Map.empty
 
 let private mark (ids: string list) (on: bool) (set: Set<string>) =
@@ -1065,6 +1088,7 @@ let private updateModel msg model =
             EditingPurchase = None
             PendingPurchaseRemove = None
             StoreSearch = None
+            EditingAisle = None
             MenuOpen = false },
         synced
     // Each query holds every pantry's rows; the model keeps those and shows
@@ -1109,6 +1133,38 @@ let private updateModel msg model =
             Synced = { model.Synced with Aisles = aisles }
             Aisles = inPantry model.Pantry (fun (a: AisleRow) -> a.pantry_id) aisles },
         Cmd.none
+    | AisleFixesChanged fixes ->
+        { model with
+            Synced = { model.Synced with AisleFixes = fixes }
+            AisleFixes = inPantry model.Pantry (fun (a: AisleFix) -> a.pantry_id) fixes },
+        Cmd.none
+    | StartEditAisle(row, aisle) -> { model with EditingAisle = Some(row, aisle); SwipedItem = None }, Cmd.none
+    | EditAisleChanged text ->
+        { model with EditingAisle = model.EditingAisle |> Option.map (fun (row, _) -> row, text) }, Cmd.none
+    | CancelEditAisle -> { model with EditingAisle = None }, Cmd.none
+    | SaveEditAisle item ->
+        match model.EditingAisle, currentPantry model with
+        | Some(_, typed), Some pantry ->
+            let item = Shared.Aisle.key item
+            let aisle = Shared.Aisle.clean typed
+            let model = { model with EditingAisle = None }
+            let isIt (f: AisleFix) = f.store_id = pantry.walmart_store && f.item = item
+
+            // Left as it was, or empty all along: not a correction.
+            if aisle = (homeAisles model |> Map.tryFind item |> Option.defaultValue "") then
+                model, Cmd.none
+            else
+                let fix =
+                    { AisleFix.id = string (Guid.NewGuid())
+                      pantry_id = pantry.id
+                      store_id = pantry.walmart_store
+                      item = item
+                      aisle = aisle }
+
+                { model with
+                    AisleFixes = List.filter (isIt >> not) model.AisleFixes @ (if aisle = "" then [] else [ fix ]) },
+                fireAndForget (Db.setAisle fix (userId model))
+        | _ -> { model with EditingAisle = None }, Cmd.none
     | MenusChanged menus ->
         { model with
             Synced = { model.Synced with Menus = menus }
@@ -2610,7 +2666,8 @@ module private Press =
 /// it open on its options, anything short of that puts it back. Mostly-
 /// vertical movement is left to the page, which is scrolling.
 module private Swipe =
-    /// How far an open row sits to the left: the width of its options.
+    /// The width of one option behind a row, which an open row sits that far
+    /// to the left of; or of two.
     let width = 88.0
     let private openAt = 40.0
     let private slop = 10.0
@@ -2618,7 +2675,8 @@ module private Swipe =
     type private Drag =
         { X: float
           Y: float
-          /// Where the row sat when the finger went down: 0, or `-width` open.
+          Width: float
+          /// Where the row sat when the finger went down: 0, or `-Width` open.
           Base: float
           Row: obj
           mutable Swiping: bool
@@ -2626,11 +2684,14 @@ module private Swipe =
 
     let mutable private drag: Drag option = None
 
-    let start (e: Browser.Types.PointerEvent) (isOpen: bool) =
+    let start (e: Browser.Types.PointerEvent) (isOpen: bool) (options: int) =
+        let width = width * float options
+
         drag <-
             Some
                 { X = e.clientX
                   Y = e.clientY
+                  Width = width
                   Base = (if isOpen then -width else 0.0)
                   Row = e.currentTarget
                   Swiping = false
@@ -2648,7 +2709,7 @@ module private Swipe =
 
             if d.Swiping then
                 // Only leftwards, and not much past the options.
-                d.Offset <- min 0.0 (max (-width * 1.3) (d.Base + dx))
+                d.Offset <- min 0.0 (max (-d.Width - width * 0.3) (d.Base + dx))
                 d.Row?style?transition <- "none"
                 // `translate`, not `transform`: it is what the row's classes set.
                 d.Row?style?translate <- $"{d.Offset}px"
@@ -2823,6 +2884,46 @@ let private aisleBadge (isDone: bool) (aisle: string) =
           prop.ariaLabel $"Aisle {aisle}"
           prop.text aisle ]
 
+/// The aisle as a button that turns into a field for correcting it. Enter or
+/// tapping away saves, Escape doesn't, and emptying it goes back to what was
+/// looked up. `shown` is what to tap, `None` for nothing. Not a form: a
+/// recipe's page is one already.
+let private aisleEditor (model: Model) (row: string) (item: string) (aisle: string) (shown: ReactElement option) dispatch =
+    match model.EditingAisle, shown with
+    | Some(editing, draft), _ when editing = row ->
+        Html.input
+            [ prop.className "w-20 shrink-0 select-text border border-gray-400 px-1.5 text-right uppercase tabular-nums outline-none focus:border-gray-900"
+              prop.type' "text"
+              prop.ariaLabel $"Aisle for {item}"
+              prop.placeholder "A12"
+              prop.maxLength 20
+              prop.autoComplete "off"
+              prop.autoCapitalize.characters
+              prop.custom ("spellCheck", false)
+              prop.custom ("enterKeyHint", "done")
+              prop.autoFocus true
+              prop.value draft
+              prop.onFocus (fun e -> (e.target :?> Browser.Types.HTMLInputElement).select ())
+              prop.onPointerDown (fun e -> e.stopPropagation ())
+              prop.onChange (EditAisleChanged >> dispatch)
+              prop.onKeyDown (fun e ->
+                  if e.key = "Enter" then
+                      e.preventDefault ()
+                      dispatch (SaveEditAisle item)
+                  elif e.key = "Escape" then
+                      dispatch CancelEditAisle)
+              prop.onBlur (fun _ -> dispatch (SaveEditAisle item)) ]
+    | _, Some shown ->
+        Html.button
+            [ prop.type' "button"
+              prop.className "flex shrink-0"
+              prop.ariaLabel (if aisle = "" then $"Set the aisle for {item}" else $"Change aisle {aisle} for {item}")
+              // Its own press, not the start of one on the row.
+              prop.onPointerDown (fun e -> e.stopPropagation ())
+              prop.onClick (fun _ -> dispatch (StartEditAisle(row, aisle)))
+              prop.children [ shown ] ]
+    | _, None -> Html.none
+
 /// Under a recipe's steps, for a pantry with a home Walmart: each ingredient's
 /// aisle, or that it has none, or that nobody has looked; and a button to look
 /// for the ones without.
@@ -2871,6 +2972,7 @@ let private recipeAisles (model: Model) (body: string) dispatch =
                                                       "Retry missing"
                                               )
                                               prop.onClick (fun _ -> dispatch (LookUpAisles(pantry, missing))) ] ] ]
+                        Html.p [ prop.className "mb-1 text-sm text-gray-500"; prop.text "Tap an aisle to correct it." ]
                         Html.ul
                             [ for name, aisle in ingredients ->
                                   Html.li
@@ -2878,11 +2980,19 @@ let private recipeAisles (model: Model) (body: string) dispatch =
                                         prop.className "flex items-center justify-between gap-3 py-0.5"
                                         prop.children
                                             [ Html.span [ prop.className "min-w-0 truncate"; prop.text name ]
+                                              let edit aisle shown = aisleEditor model name name aisle (Some shown) dispatch
+
                                               let none (why: string) =
-                                                  Html.span [ prop.className "shrink-0 text-sm text-gray-400"; prop.text why ]
+                                                  edit
+                                                      ""
+                                                      (Html.span
+                                                          [ prop.className "text-sm text-gray-400"
+                                                            prop.children
+                                                                [ Html.text $"{why} "
+                                                                  Html.span [ prop.className "text-gray-600 underline"; prop.text "Set" ] ] ])
 
                                               match aisle, lookupOf name with
-                                              | Some aisle, _ when aisle <> "" -> aisleBadge false aisle
+                                              | Some aisle, _ when aisle <> "" -> edit aisle (aisleBadge false aisle)
                                               | _, Some Looking ->
                                                   Html.span
                                                       [ prop.className "spinner my-0.5 shrink-0"
@@ -3035,8 +3145,9 @@ type private RowMode =
 /// the text and left out of it: editing changes the item, never where it came
 /// from. On a phone it drops to a second line of its own instead.
 ///
-/// `aisle` is where the home store keeps it, at the right edge; "" for nowhere
-/// known.
+/// `aisle` is where the home store keeps it, at the right edge. `onAisle`
+/// corrects that, from beside "Group", which is the way to it for a row that
+/// shows no aisle; `None` without a home store.
 ///
 /// `grouped` is what a group stands for: the items merged into it, each as
 /// its text and the recipes it came from, drawn as a small tree under it. A
@@ -3045,7 +3156,8 @@ let private itemRow
     (id: string)
     (text: string)
     (note: string)
-    (aisle: string)
+    (aisle: ReactElement)
+    (onAisle: (unit -> unit) option)
     (isDone: bool)
     (editing: string option)
     (mode: RowMode)
@@ -3076,6 +3188,17 @@ let private itemRow
                       [ // Behind the row, uncovered as it slides left.
                         match mode with
                         | Normal _ ->
+                            match onAisle with
+                            | Some onAisle ->
+                                Html.button
+                                    [ prop.type' "button"
+                                      prop.className "absolute inset-y-0 right-22 flex w-22 items-center justify-center bg-gray-600 text-sm font-medium text-white"
+                                      prop.tabIndex (if swiped then 0 else -1)
+                                      prop.ariaHidden (not swiped)
+                                      prop.text "Aisle"
+                                      prop.onClick (fun _ -> onAisle ()) ]
+                            | None -> Html.none
+
                             Html.button
                                 [ prop.type' "button"
                                   // w-22 is `Swipe.width`.
@@ -3090,7 +3213,9 @@ let private itemRow
                                   "swipe-row relative flex select-none items-center gap-2 py-1 transition-[translate] duration-200"
                                   + (if picked then " bg-gray-100" else " bg-white")
                                   // Where it rests; a drag moves it inline and hands back to this.
-                                  + (if swiped then " -translate-x-22" else " translate-x-0")
+                                  + (if not swiped then " translate-x-0"
+                                     elif onAisle.IsSome then " -translate-x-44"
+                                     else " -translate-x-22")
                               )
                               prop.onPointerDown (fun e ->
                                   if editing.IsNone && e.button = 0 then
@@ -3100,7 +3225,7 @@ let private itemRow
 
                                       match mode with
                                       | Normal swiped ->
-                                          Swipe.start e swiped
+                                          Swipe.start e swiped (if onAisle.IsSome then 2 else 1)
                                           Press.start e (fun () -> dispatch (StartEditItem id))
                                       | Picking _ -> Press.start e ignore)
                               prop.onPointerMove (fun e -> if Swipe.move e then Press.cancel () else Press.move e)
@@ -3183,8 +3308,7 @@ let private itemRow
                                                         ("text-sm " + (if isDone then "text-gray-300" else "text-gray-400"))
                                                         note ] ]
 
-                                        if aisle <> "" then
-                                            aisleBadge isDone aisle ] ] ] ]
+                                        aisle ] ] ] ]
                 // What the group stands for, one line each, hung off a rule
                 // that drops from under the checkbox.
                 if isGroup then
@@ -3300,8 +3424,20 @@ let private groceriesPage (model: Model) dispatch =
             (Shared.Note.text
                 [ Shared.Note.addedBy (whoAdded model item.user_id)
                   Shared.Note.from (Shared.ShoppingItem.sources recipeIngredients item.name) ])
-            // The heading says it, when there are headings.
-            (if byAisle && item.``done`` = 0 then "" else aisleOf item)
+            (let aisle = aisleOf item
+             let isDone = item.``done`` <> 0
+
+             // The heading says it, when there are headings.
+             if aisle = "" || (byAisle && not isDone) then
+                 aisleEditor model item.id item.name aisle None dispatch
+             elif model.Grouping.IsSome then
+                 aisleBadge isDone aisle
+             else
+                 aisleEditor model item.id item.name aisle (Some(aisleBadge isDone aisle)) dispatch)
+            (match currentPantry model with
+             | Some pantry when pantry.walmart_store <> "" ->
+                 Some(fun () -> dispatch (StartEditAisle(item.id, aisleOf item)))
+             | _ -> None)
             (item.``done`` <> 0)
             editing
             (match model.Grouping with
@@ -3559,7 +3695,7 @@ let private purchaseRow (model: Model) (purchase: Purchase) dispatch =
                       prop.onPointerDown (fun e ->
                           if e.button = 0 then
                               e.currentTarget?setPointerCapture (e.pointerId)
-                              Swipe.start e swiped
+                              Swipe.start e swiped 1
                               Press.start e ignore)
                       prop.onPointerMove (fun e -> if Swipe.move e then Press.cancel () else Press.move e)
                       prop.onPointerCancel (fun _ ->

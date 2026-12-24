@@ -232,3 +232,18 @@ CREATE TABLE IF NOT EXISTS aisles (
     UNIQUE (pantry_id, store_id, item)
 );
 CREATE INDEX IF NOT EXISTS aisles_store_item ON aisles (store_id, item);
+
+-- An aisle somebody typed in themselves. In a table of its own, which no lookup
+-- writes to, and it wins over whatever `aisles` has for the same thing. No
+-- unique constraint: two devices offline may each have made one, and an upload
+-- that can't be applied would jam the queue. The newest is the one that counts.
+CREATE TABLE IF NOT EXISTS aisle_fixes (
+    id          uuid PRIMARY KEY,
+    pantry_id   uuid NOT NULL,
+    user_id     text NOT NULL,
+    store_id    text NOT NULL,
+    item        text NOT NULL,
+    aisle       text NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS aisle_fixes_pantry_id ON aisle_fixes (pantry_id);

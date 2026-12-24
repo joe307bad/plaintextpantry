@@ -73,6 +73,13 @@ type AisleAnswer =
 module Aisle =
     let key (item: string) = item.Trim().ToLowerInvariant()
 
+    /// An aisle typed in by hand, the way the store writes them: "ap 6" is
+    /// AP6. "" for nothing typed.
+    let clean (typed: string) =
+        let packed = typed.ToUpperInvariant() |> String.filter (fun c -> not (Char.IsWhiteSpace c))
+        let bare = if packed.StartsWith "AISLE" then packed.Substring 5 else packed
+        bare.Substring(0, min 12 bare.Length)
+
     /// What aisles are put in order by: "A9" before "A13", and an item with
     /// none after them all.
     let order (aisle: string) =

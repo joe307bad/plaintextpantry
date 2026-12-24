@@ -103,3 +103,11 @@ let ``aisles go by number, and nowhere goes last`` () =
         [ "A9"; "A13"; "A25"; "AP6"; "G"; "" ],
         [ "A25"; ""; "G"; "A9"; "AP6"; "A13" ] |> List.sortBy Aisle.order
     )
+
+[<Theory>]
+[<InlineData(" ap 6 ", "AP6")>]
+[<InlineData("aisle a12", "A12")>]
+[<InlineData("  ", "")>]
+[<InlineData("abcdefghijklmnop", "ABCDEFGHIJKL")>]
+let ``a typed aisle is written like the store's`` (typed: string, expected: string) =
+    Assert.Equal(expected, Aisle.clean typed)
