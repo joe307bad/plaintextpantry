@@ -62,6 +62,12 @@ type Store =
     { Id: string
       Address: string }
 
+/// What came of looking a grocery up at the home store: its aisle, or "" and
+/// why there isn't one.
+type AisleAnswer =
+    { Aisle: string
+      Why: string }
+
 /// Where the home store keeps a grocery. The server looks an item up by name
 /// once and remembers it, so the name is what the two are matched by.
 module Aisle =
@@ -376,13 +382,20 @@ module Codec =
                   Address = get.Required.Field "address" Decode.string })
         )
 
-    /// A pantry, and the groceries to find in its home store.
-    let encodeAisleLookup (pantry: string) (items: string list) =
-        Encode.object [ "pantry", Encode.string pantry; "items", items |> List.map Encode.string |> Encode.list ]
+    /// A pantry, and a grocery to find in its home store.
+    let encodeAisleLookup (pantry: string) (item: string) =
+        Encode.object [ "pantry", Encode.string pantry; "item", Encode.string item ]
 
-    let decodeAisleLookup: Decoder<string * string list> =
+    let decodeAisleLookup: Decoder<string * string> =
+        Decode.object (fun get -> get.Required.Field "pantry" Decode.string, get.Required.Field "item" Decode.string)
+
+    let encodeAisleAnswer (answer: AisleAnswer) =
+        Encode.object [ "aisle", Encode.string answer.Aisle; "why", Encode.string answer.Why ]
+
+    let decodeAisleAnswer: Decoder<AisleAnswer> =
         Decode.object (fun get ->
-            get.Required.Field "pantry" Decode.string, get.Required.Field "items" (Decode.list Decode.string))
+            { Aisle = get.Required.Field "aisle" Decode.string
+              Why = get.Required.Field "why" Decode.string })
 
     let encodeCrudOp (op: CrudOp) =
         Encode.object
@@ -428,7 +441,7 @@ module Route =
     let upload = "/api/sync/upload"
     /// Walmarts by ZIP code or address: `?q=`.
     let walmartStores = "/api/walmart/stores"
-    /// Asks for the aisles of some groceries.
+    /// Looks up the aisle of a grocery, and waits for it.
     let aisles = "/api/aisles"
     /// What a tap on Sync saw when it didn't land, for the server log.
     let syncReport = "/api/sync/report"

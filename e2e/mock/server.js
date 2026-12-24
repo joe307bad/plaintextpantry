@@ -174,10 +174,13 @@ const server = createServer(async (req, res) => {
         return json(res, 200, {});
       }
 
-      case '/api/aisles':
-        await readBody(req);
-        res.writeHead(204).end();
-        return;
+      case '/api/aisles': {
+        // The salt is quick to find, and the rest take longer not to be.
+        const { item } = JSON.parse(await readBody(req));
+        const found = item === 'fine sea salt';
+        await new Promise((done) => setTimeout(done, found ? 300 : 2000));
+        return json(res, 200, found ? { aisle: 'AP7', why: '' } : { aisle: '', why: 'no aisle listed' });
+      }
 
       // The home-Walmart picker: these two, for any ZIP code but 00000.
       case '/api/walmart/stores':

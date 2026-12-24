@@ -230,14 +230,22 @@ module private Api =
             | Error err -> return failwithf "Bad stores response: %s" err
         }
 
-    let lookUpAisles (pantryId: string) (items: string list) =
-        fetch
-            Route.aisles
-            [ Method HttpMethod.POST
-              requestHeaders [ ContentType "application/json" ]
-              Body(BodyInit.Case3(Encode.toString 0 (Codec.encodeAisleLookup pantryId items))) ]
-        |> Promise.bind ensureOk
-        |> Promise.map ignore
+    let lookUpAisle (pantryId: string) (item: string) =
+        promise {
+            let! response =
+                fetch
+                    Route.aisles
+                    [ Method HttpMethod.POST
+                      requestHeaders [ ContentType "application/json" ]
+                      Body(BodyInit.Case3(Encode.toString 0 (Codec.encodeAisleLookup pantryId item))) ]
+                |> Promise.bind ensureOk
+
+            let! body = response.text ()
+
+            match Decode.fromString Codec.decodeAisleAnswer body with
+            | Ok answer -> return answer
+            | Error err -> return failwithf "Bad aisle response: %s" err
+        }
 
     /// One page visit, counted for the usage dashboard. Fire-and-forget and
     /// silent: a counter is not worth a failed navigation, a retry or a line
@@ -1222,9 +1230,9 @@ let watchAisles (onChange: AisleRow list -> unit) =
 /// everything else.
 let findStores (typed: string) = Api.findStores typed
 
-/// Asks the server to find these in the home store, by name; the aisles sync
-/// down as it does. Needs a connection too.
-let lookUpAisles (pantryId: string) (items: string list) = Api.lookUpAisles pantryId items
+/// Has the server find this in the home store, by name, which takes it about
+/// ten seconds. Needs a connection too.
+let lookUpAisle (pantryId: string) (item: string) = Api.lookUpAisle pantryId item
 
 /// How the grocery list is laid out on this device. Aisles are folded and
 /// crossed out by the items in them, so one that gets something new is open

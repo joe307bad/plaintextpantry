@@ -110,6 +110,12 @@ let private forgetTyping =
         document.body.appendChild frame |> ignore
         frame.remove ())
 
+/// An ingredient's aisle being looked up from its recipe: still out, or what
+/// came of it.
+type AisleLookup =
+    | Looking
+    | Looked of Shared.AisleAnswer
+
 /// Looking for a home Walmart on the settings page: what is typed, and what it
 /// found - `None` until it has been asked, and while it is being.
 type StoreSearch =
@@ -158,6 +164,9 @@ type Model =
       Aisles: AisleRow list
       /// Whether groceries are under their aisles, and which aisles are shut.
       AisleView: Db.AisleView
+      /// Aisles asked for from a recipe since the app opened, by store and
+      /// `Aisle.key`.
+      AisleLookups: Map<string * string, AisleLookup>
       /// `Some` while a home Walmart is being picked.
       StoreSearch: StoreSearch option
       /// The blank "Paste a product link" row.
@@ -292,9 +301,9 @@ type Msg =
     /// Crosses an aisle's heading out and shuts it, or the reverse. The items
     /// are left as they are.
     | CrossAisle of itemIds: string list * crossed: bool
-    /// Has the server look for these in the home store.
-    | LookUpAisles of pantryId: string * items: string list
-    | AislesAskedFor of ok: bool
+    /// Has the server look for these in the home store, each by itself.
+    | LookUpAisles of Db.Pantry * items: string list
+    | AisleLookedUp of store: string * item: string * Shared.AisleAnswer
     | StartStoreSearch
     | StoreSearchChanged of string
     | SearchStores
@@ -548,6 +557,7 @@ let init () =
       Purchases = []
       Aisles = []
       AisleView = Db.AisleView.load ()
+      AisleLookups = Map.empty
       StoreSearch = None
       NewPurchase = ""
       EditingPurchase = None
@@ -928,10 +938,18 @@ let private ingredientsOf (recipe: Recipe) =
 let private homeAisles (model: Model) =
     match currentPantry model with
     | Some pantry when pantry.walmart_store <> "" ->
-        model.Aisles
-        |> List.filter (fun a -> a.store_id = pantry.walmart_store)
-        |> List.map (fun a -> a.item, a.aisle)
-        |> Map.ofList
+        let synced =
+            model.Aisles
+            |> List.filter (fun a -> a.store_id = pantry.walmart_store)
+            |> List.map (fun a -> a.item, a.aisle)
+            |> Map.ofList
+
+        // One just found here needn't wait to sync down.
+        (synced, model.AisleLookups)
+        ||> Map.fold (fun all (store, item) lookup ->
+            match lookup with
+            | Looked { Aisle = aisle } when aisle <> "" && store = pantry.walmart_store -> Map.add item aisle all
+            | _ -> all)
     | _ -> Map.empty
 
 let private mark (ids: string list) (on: bool) (set: Set<string>) =
@@ -1595,13 +1613,19 @@ let private updateModel msg model =
                 Folded = mark ids crossed model.AisleView.Folded
                 Crossed = mark ids crossed model.AisleView.Crossed }
             model
-    | LookUpAisles(pantryId, items) ->
-        model,
-        Cmd.OfPromise.either (Db.lookUpAisles pantryId) items (fun () -> AislesAskedFor true) (fun err ->
-            console.error err
-            AislesAskedFor false)
-    | AislesAskedFor ok ->
-        toast (if ok then "Looking. Aisles show up as they're found." else "Couldn't ask. Check your connection.") model
+    | LookUpAisles(pantry, items) ->
+        let store = pantry.walmart_store
+        let items = items |> List.map Shared.Aisle.key
+
+        { model with
+            AisleLookups = items |> List.fold (fun all item -> Map.add (store, item) Looking all) model.AisleLookups },
+        Cmd.batch
+            [ for item in items ->
+                  Cmd.OfPromise.either (Db.lookUpAisle pantry.id) item (fun answer -> AisleLookedUp(store, item, answer)) (fun err ->
+                      console.error err
+                      AisleLookedUp(store, item, { Aisle = ""; Why = "couldn't connect" })) ]
+    | AisleLookedUp(store, item, answer) ->
+        { model with AisleLookups = Map.add (store, item) (Looked answer) model.AisleLookups }, Cmd.none
     | StartStoreSearch -> { model with StoreSearch = Some { Typed = ""; Searching = false; Found = None } }, Cmd.none
     | StoreSearchChanged text ->
         { model with StoreSearch = model.StoreSearch |> Option.map (fun s -> { s with Typed = text }) }, Cmd.none
@@ -2814,6 +2838,11 @@ let private recipeAisles (model: Model) (body: string) dispatch =
             |> List.distinctBy Shared.Aisle.key
             |> List.map (fun name -> name, aisles |> Map.tryFind (Shared.Aisle.key name))
 
+        let lookupOf (name: string) =
+            model.AisleLookups |> Map.tryFind (pantry.walmart_store, Shared.Aisle.key name)
+
+        let looking = ingredients |> List.filter (fun (name, _) -> lookupOf name = Some Looking)
+
         let missing =
             ingredients |> List.filter (fun (_, aisle) -> Option.defaultValue "" aisle = "") |> List.map fst
 
@@ -2821,7 +2850,8 @@ let private recipeAisles (model: Model) (body: string) dispatch =
             Html.none
         else
             Html.section
-                [ prop.className "mt-6 max-w-sm"
+                [ // Room at the end to scroll the last one clear of the menu button.
+                  prop.className "mt-6 max-w-sm pb-16 lg:pb-0"
                   prop.children
                       [ Html.div
                             [ prop.className "mb-1 flex items-center justify-between gap-3"
@@ -2830,14 +2860,17 @@ let private recipeAisles (model: Model) (body: string) dispatch =
                                     if not missing.IsEmpty then
                                         Html.button
                                             [ prop.type' "button"
-                                              prop.className "border border-gray-300 px-3 py-1 text-sm text-gray-700 hover:bg-gray-50"
+                                              prop.className "border border-gray-300 px-3 py-1 text-sm text-gray-700 hover:bg-gray-50 disabled:text-gray-400"
+                                              prop.disabled (not looking.IsEmpty)
                                               prop.text (
-                                                  if ingredients |> List.forall (snd >> Option.isNone) then
+                                                  if not looking.IsEmpty then
+                                                      $"Looking ({looking.Length} left)"
+                                                  elif ingredients |> List.forall (snd >> Option.isNone) then
                                                       "Look up aisles"
                                                   else
                                                       "Retry missing"
                                               )
-                                              prop.onClick (fun _ -> dispatch (LookUpAisles(pantry.id, missing))) ] ] ]
+                                              prop.onClick (fun _ -> dispatch (LookUpAisles(pantry, missing))) ] ] ]
                         Html.ul
                             [ for name, aisle in ingredients ->
                                   Html.li
@@ -2845,10 +2878,19 @@ let private recipeAisles (model: Model) (body: string) dispatch =
                                         prop.className "flex items-center justify-between gap-3 py-0.5"
                                         prop.children
                                             [ Html.span [ prop.className "min-w-0 truncate"; prop.text name ]
-                                              match aisle with
-                                              | None -> Html.span [ prop.className "shrink-0 text-sm text-gray-400"; prop.text "not looked up" ]
-                                              | Some "" -> Html.span [ prop.className "shrink-0 text-sm text-gray-400"; prop.text "no aisle found" ]
-                                              | Some aisle -> aisleBadge false aisle ] ] ] ] ]
+                                              let none (why: string) =
+                                                  Html.span [ prop.className "shrink-0 text-sm text-gray-400"; prop.text why ]
+
+                                              match aisle, lookupOf name with
+                                              | Some aisle, _ when aisle <> "" -> aisleBadge false aisle
+                                              | _, Some Looking ->
+                                                  Html.span
+                                                      [ prop.className "spinner my-0.5 shrink-0"
+                                                        prop.role "status"
+                                                        prop.ariaLabel $"Looking for {name}" ]
+                                              | _, Some(Looked answer) -> none answer.Why
+                                              | None, None -> none "not looked up"
+                                              | Some _, None -> none "no aisle found" ] ] ] ] ]
     | _ -> Html.none
 
 let private detailPage (model: Model) (id: string) (known: CooklangEditor.KnownNames) dispatch =

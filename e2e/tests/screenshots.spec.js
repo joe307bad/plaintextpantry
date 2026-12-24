@@ -176,10 +176,19 @@ test('home Walmart: aisles, change, remove', async ({ page }) => {
   await page.goto(`/recipe/${featuredRecipeId}`);
   await expect(page.locator('[aria-label="Aisle A9"]')).toBeVisible();
   await expect(page.getByText('not looked up').first()).toBeVisible();
-  const asked = page.waitForRequest('**/api/aisles');
+  // Each has a spinner until its own answer is in, found or not.
+  const asked = [];
+  page.on('request', (r) => r.url().endsWith('/api/aisles') && asked.push(r.postDataJSON().item));
   await page.getByRole('button', { name: 'Retry missing' }).click();
-  expect((await asked).postDataJSON().items).not.toContain('bread flour');
-  await expect(page.getByText(/Aisles show up as/)).toBeVisible();
+  await expect(page.getByLabel('Looking for fine sea salt')).toBeVisible();
+  await expect(page.locator('[aria-label="Aisle AP7"]')).toBeVisible();
+  await expect(page.getByLabel('Looking for olive oil')).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Looking \(\d+ left\)$/ })).toBeDisabled();
+  await expect(page.getByText('no aisle listed').first()).toBeVisible();
+  await expect(page.getByLabel(/^Looking for/)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Retry missing' })).toBeEnabled();
+  expect(asked).toContain('olive oil');
+  expect(asked).not.toContain('bread flour');
 
   await page.goto('/settings');
   await expect(page.getByText('100 Main St, Springfield')).toBeVisible();

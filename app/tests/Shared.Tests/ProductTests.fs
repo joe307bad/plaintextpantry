@@ -161,11 +161,11 @@ let ``walmart search: the first result nobody paid for, sold by walmart`` () =
     let other = item 2 "Somebody" ""
     let gone = item 3 "Walmart.com" ""","out_of_stock":true"""
     let good = item 4 "Walmart.com" ""","sponsored":false"""
-    Assert.Equal(Some(Some "4"), Product.readWalmartSearch (json [ paid; other; gone; good ]))
-    Assert.Equal(Some(Some "3"), Product.readWalmartSearch (json [ paid; other; gone ]))
-    Assert.Equal(Some(Some "1"), Product.readWalmartSearch (json [ other; paid ]))
-    Assert.Equal(Some None, Product.readWalmartSearch (json [ other ]))
-    Assert.Equal(Some None, Product.readWalmartSearch """{"error":"Walmart hasn't returned any results for this query."}""")
+    Assert.Equal(Some [ "4"; "3" ], Product.readWalmartSearch (json [ paid; other; gone; good ]))
+    Assert.Equal(Some [ "3"; "1" ], Product.readWalmartSearch (json [ paid; other; gone ]))
+    Assert.Equal(Some [ "1" ], Product.readWalmartSearch (json [ other; paid ]))
+    Assert.Equal(Some [], Product.readWalmartSearch (json [ other ]))
+    Assert.Equal(Some [], Product.readWalmartSearch """{"error":"Walmart hasn't returned any results for this query."}""")
     Assert.Equal(None, Product.readWalmartSearch "<html>")
 
 [<Fact>]

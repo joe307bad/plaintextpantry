@@ -3,15 +3,19 @@
 ///
 /// Two SerpApi requests per thing: a search at that store, for the product its
 /// name stands for ("parmesan"), and that product, for where the store keeps
-/// it. What comes back is kept for two months, and shared by every pantry with
-/// the same store, so a list of the usual things costs nothing. The rest goes
-/// through `Db.claimLookup` like any other lookup, and stops short of the
-/// limits, leaving some of each for the prices on the shopping list.
+/// it - or a third, for the next likeliest product, when it doesn't say. What
+/// comes back is kept for two months, and shared by every pantry with the same
+/// store, so a list of the usual things costs nothing. The rest goes through
+/// `Db.claimLookup` like any other lookup, and stops short of the limits,
+/// leaving some of each for the prices on the shopping list.
+///
+/// Every lookup logs a line, "aisles: 2280 sage: ...", with what it came to,
+/// or why nothing, and how long each request took.
 module Server.Aisles
 
 open System
 open System.Collections.Concurrent
-open System.Threading
+open System.Diagnostics
 open System.Threading.Tasks
 open Shared
 open Server.Config
@@ -20,127 +24,163 @@ open Server.Config
 type private Outcome =
     /// The aisle, "" when the store lists none, and the product it is of.
     | Answered of aisle: string * product: string
-    /// It went wrong; whatever next touches the list tries again.
-    | Failed
-    /// There is no point asking about anything else for now.
-    | Stop
-    /// As `Stop`, but there will be within the hour.
+    /// Nothing was learned; whatever next touches the list tries again.
+    | Failed of why: string
+    /// The hour's lookups are gone. As `Failed`, but worth another go by itself.
     | Later
-
-/// One request at a time, from one list at a time.
-let private turn = new SemaphoreSlim(1)
 
 /// Pantries with a second try already booked.
 let private booked = ConcurrentDictionary<Guid, bool>()
 
-/// The SerpApi free plan allows 50 an hour; prices get what this leaves.
-let private perHour = 40
+/// Lookups under way, by store and item, so that a list and a recipe wanting
+/// the same thing at once pay for it once.
+let private underWay = ConcurrentDictionary<string * string, Lazy<Task<Outcome>>>()
+
+/// Under what SerpApi allows (250); prices get what this leaves.
+let private perHour = 200
 let private keptForPrices = 50
 
-let private lookUp (config: Config) (store: string) (item: string) : Task<Outcome> =
+let private ask (config: Config) (store: string) (item: string) : Task<Outcome> =
     task {
         let cs = config.ConnectionString
         let shop = "walmart." + store
+        let took = ResizeArray<string>()
 
         /// One request, if allowed: what it said, or how that ends things.
-        let ask (about: string) (request: unit -> Task<'a option * int>) : Task<Result<'a, Outcome>> =
+        let request (step: string) (about: string) (send: unit -> Task<'a option * int>) : Task<Result<'a, Outcome>> =
             task {
-                match! Db.claimLookup cs "serpapi" (config.SerpApiLimit - keptForPrices) perHour shop about with
+                match! Db.claimLookup cs "serpapi" (config.SerpApiLimit - keptForPrices) perHour shop $"{step} {about}" with
                 | Error refusal ->
-                    eprintfn "aisles: not asking about %s: %A" about refusal
+                    took.Add $"{step} not allowed ({refusal})"
 
                     return
                         Error(
                             match refusal with
                             | Db.ThisHour -> Later
-                            | Db.AskedAlready -> Failed
-                            | Db.Spent _
-                            | Db.Resting -> Stop
+                            | Db.AskedAlready -> Failed "tried twice today"
+                            | Db.Spent _ -> Failed "monthly limit reached"
+                            | Db.Resting -> Failed "Walmart lookup is paused"
                         )
                 | Ok claim ->
-                    let! answer, status = request ()
+                    let clock = Stopwatch.StartNew()
+                    let! answer, status = send ()
+                    let seconds = clock.Elapsed.TotalSeconds.ToString "0.0"
+                    took.Add $"{step} {about} {status} {seconds}s"
                     do! Db.settleLookup cs claim status
-                    return (match answer with
-                            | Some answer -> Ok answer
-                            | None -> Error Failed)
+
+                    return
+                        match answer with
+                        | Some answer -> Ok answer
+                        | None when status = 0 -> Error(Failed "Walmart lookup timed out")
+                        | None -> Error(Failed $"Walmart lookup failed ({status})")
             }
 
-        match! ask $"search {item}" (fun () -> Product.searchWalmart config.SerpApiKey store item) with
-        | Error outcome -> return outcome
-        | Ok None -> return Answered("", "")
-        | Ok(Some product) ->
-            match! ask $"aisle {product}" (fun () -> Product.walmartAisle config.SerpApiKey store product) with
-            | Error outcome -> return outcome
-            | Ok(title, aisle) -> return Answered(aisle, title)
+        /// The first of the products that has an aisle.
+        let rec firstAisle (products: string list) (seen: string) : Task<Outcome> =
+            task {
+                match products with
+                | [] -> return Answered("", seen)
+                | product :: others ->
+                    match! request "aisle" product (fun () -> Product.walmartAisle config.SerpApiKey store product) with
+                    // The next one going wrong doesn't undo what the first said.
+                    | Error _ when seen <> "" -> return Answered("", seen)
+                    | Error outcome -> return outcome
+                    | Ok(title, "") -> return! firstAisle others (if seen = "" then title else seen)
+                    | Ok(title, aisle) -> return Answered(aisle, title)
+            }
+
+        let! outcome =
+            task {
+                match! request "find" item (fun () -> Product.searchWalmart config.SerpApiKey store item) with
+                | Error outcome -> return outcome
+                | Ok products -> return! firstAisle products ""
+            }
+
+        let result =
+            match outcome with
+            | Answered("", "") -> "NO PRODUCT FOUND"
+            | Answered("", product) -> $"NO AISLE LISTED for \"{product}\""
+            | Answered(aisle, product) -> $"{aisle}, \"{product}\""
+            | Failed why -> $"FAILED, {why}"
+            | Later -> "PUT OFF, hourly limit"
+
+        let steps = String.Join("; ", took)
+        eprintfn "aisles: %s %s: %s [%s]" store item result steps
+        return outcome
     }
 
-/// Looks up whatever `wanted` comes to - a store, and things by
-/// `Aisle.key` - once it is this one's turn. Not waited on, and never throws.
-/// `again` asks afresh about what was asked before and had no aisle.
-let rec private run (config: Config) (pantry: Guid) (again: bool) (wanted: unit -> Task<string * string list>) : unit =
+/// Finds one thing and writes it down for the pantry. `again` asks afresh
+/// about what was asked before and had no aisle.
+let private lookUp (config: Config) (pantry: Guid) (store: string) (again: bool) (item: string) : Task<Outcome> =
+    task {
+        let cs = config.ConnectionString
+
+        try
+            let! outcome =
+                task {
+                    match! Db.knownAisle cs store item with
+                    | Some(aisle, product) when aisle <> "" || not again -> return Answered(aisle, product)
+                    | _ ->
+                        let key = store, item
+
+                        try
+                            return! underWay.GetOrAdd(key, (fun _ -> lazy (ask config store item))).Value
+                        finally
+                            underWay.TryRemove key |> ignore
+                }
+
+            match outcome with
+            | Answered(aisle, product) -> do! Db.saveAisle cs pantry store item aisle product
+            | _ -> ()
+
+            return outcome
+        with e ->
+            eprintfn "aisles: %s %s: FAILED, %s" store item e.Message
+            return Failed "something went wrong"
+    }
+
+/// Fills in the aisles of whatever is on the pantry's current list and hasn't
+/// got one, all together: `Product` sees to how many are asked about at once.
+/// Not waited on, and never throws.
+let rec refresh (config: Config) (pantry: Guid) : unit =
     let work () : Task =
         task {
-            do! turn.WaitAsync()
-
             try
-                try
-                    let cs = config.ConnectionString
-                    let! store, items = wanted ()
-                    let mutable todo = items
+                let! store, items = Db.itemsWithoutAisles config.ConnectionString pantry
+                let! outcomes = items |> List.map (lookUp config pantry store false) |> Task.WhenAll
 
-                    while not todo.IsEmpty do
-                        let item = todo.Head
-                        todo <- todo.Tail
-
-                        let! outcome =
-                            task {
-                                match! Db.knownAisle cs store item with
-                                | Some(aisle, product) when aisle <> "" || not again -> return Answered(aisle, product)
-                                | _ -> return! lookUp config store item
-                            }
-
-                        match outcome with
-                        | Answered(aisle, product) -> do! Db.saveAisle cs pantry store item aisle product
-                        | Failed -> ()
-                        | Stop -> todo <- []
-                        | Later ->
-                            todo <- []
-
-                            if booked.TryAdd(pantry, true) then
-                                task {
-                                    do! Task.Delay(TimeSpan.FromMinutes 15.)
-                                    booked.TryRemove pantry |> ignore
-                                    run config pantry again wanted
-                                }
-                                |> ignore
-                with e ->
-                    eprintfn "aisles: %s" e.Message
-            finally
-                turn.Release() |> ignore
+                if Array.contains Later outcomes && booked.TryAdd(pantry, true) then
+                    task {
+                        do! Task.Delay(TimeSpan.FromMinutes 15.)
+                        booked.TryRemove pantry |> ignore
+                        refresh config pantry
+                    }
+                    |> ignore
+            with e ->
+                eprintfn "aisles: %s" e.Message
         }
 
     if config.SerpApiKey <> "" then Task.Run(Func<Task> work) |> ignore
 
-/// Fills in the aisles of whatever is on the pantry's current list and hasn't
-/// got one.
-let refresh (config: Config) (pantry: Guid) =
-    run config pantry false (fun () -> Db.itemsWithoutAisles config.ConnectionString pantry)
+/// A recipe's "Look up" button, for one ingredient, on the list or not: waited
+/// on, for a member of the pantry.
+let answer (config: Config) (user: User) (pantry: Guid) (item: string) : Task<AisleAnswer> =
+    task {
+        let item = Aisle.key item
+        let! store = Db.homeStoreFor config.ConnectionString user.Id pantry
+        let no why = { Aisle = ""; Why = why }
 
-/// A recipe's "Look up" button: these, on the list or not, for a member of the
-/// pantry. What has an aisle already is not asked about again.
-let retry (config: Config) (user: User) (pantry: Guid) (items: string list) =
-    let items =
-        items
-        |> List.map Aisle.key
-        |> List.filter (fun item -> item <> "" && item.Length <= 80)
-        |> List.distinct
-        |> List.truncate 60
-
-    run config pantry true (fun () ->
-        task {
-            let! store = Db.homeStoreFor config.ConnectionString user.Id pantry
-            return store, (if store = "" then [] else items)
-        })
+        if config.SerpApiKey = "" then return no "lookups are off"
+        elif store = "" then return no "no home Walmart"
+        elif item = "" || item.Length > 80 then return no "name is too long"
+        else
+            match! lookUp config pantry store true item with
+            | Answered("", "") -> return no "not found at this store"
+            | Answered("", _) -> return no "no aisle listed"
+            | Answered(aisle, _) -> return { Aisle = aisle; Why = "" }
+            | Failed why -> return no why
+            | Later -> return no "hourly limit, try later"
+    }
 
 /// `refresh`, for whichever pantries an upload could have given something to
 /// look up: a new or renamed grocery, or a new home store. Checking something

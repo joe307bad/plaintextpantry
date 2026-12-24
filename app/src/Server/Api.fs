@@ -221,8 +221,8 @@ let private walmartStores : HttpHandler =
                 return! json (Codec.encodeStores (Product.findStores stores typed)) next ctx
         }
 
-/// Looks up the aisles of a recipe's ingredients. Answered at once; they sync
-/// down as they are found.
+/// Looks up the aisle of a recipe's ingredient, and says what came of it. It
+/// syncs down as well, for everybody else.
 let private lookUpAisles (config: Config) : HttpHandler =
     fun next ctx ->
         task {
@@ -231,11 +231,11 @@ let private lookUpAisles (config: Config) : HttpHandler =
 
             match Decode.fromString Codec.decodeAisleLookup body with
             | Error err -> return! RequestErrors.BAD_REQUEST err next ctx
-            | Ok(pantry, items) ->
+            | Ok(pantry, item) ->
                 match Guid.TryParse(pantry: string) with
                 | true, pantry ->
-                    Aisles.retry config user pantry items
-                    return! Successful.NO_CONTENT next ctx
+                    let! answer = Aisles.answer config user pantry item
+                    return! json (Codec.encodeAisleAnswer answer) next ctx
                 | _ -> return! RequestErrors.BAD_REQUEST "Bad pantry" next ctx
         }
 

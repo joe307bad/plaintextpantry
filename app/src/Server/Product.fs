@@ -301,10 +301,10 @@ let private child (name: string) (kind: JsonValueKind) (e: JsonElement) =
     | true, v when v.ValueKind = kind -> Some v
     | _ -> None
 
-/// The product a search of a store's shelves was about: `Some None` when it
-/// found nothing. The first few are whoever paid to be, and "garlic" is not
+/// The products a search of a store's shelves was likeliest about, two at
+/// most, and none when it found nothing. The first few are whoever paid to be, and "garlic" is not
 /// garlic powder, so the first that didn't, sold by Walmart itself.
-let readWalmartSearch (json: string) : string option option =
+let readWalmartSearch (json: string) : string list option =
     parsed json (fun root ->
         let results =
             match child "organic_results" JsonValueKind.Array root with
@@ -317,7 +317,9 @@ let readWalmartSearch (json: string) : string option option =
         [ fun r -> ofWalmart r && not (isTrue "sponsored" r) && not (isTrue "out_of_stock" r)
           fun r -> ofWalmart r && not (isTrue "sponsored" r)
           ofWalmart ]
-        |> List.tryPick (fun suits -> results |> List.filter suits |> List.tryPick (property "us_item_id"))
+        |> List.collect (fun suits -> results |> List.filter suits |> List.choose (property "us_item_id"))
+        |> List.distinct
+        |> List.truncate 2
         |> Some)
 
 /// A product's name, and the aisle the store has it in ("" when it isn't said).
@@ -444,7 +446,7 @@ let private http =
             AutomaticDecompression = DecompressionMethods.All
         )
 
-    let client = new HttpClient(handler, Timeout = TimeSpan.FromSeconds 20.)
+    let client = new HttpClient(handler, Timeout = TimeSpan.FromSeconds 60.)
     let header (name: string) (value: string) = client.DefaultRequestHeaders.TryAddWithoutValidation(name, value) |> ignore
     header "User-Agent" "Mozilla/5.0 (compatible; ProductLookup/1.0)"
     header "Accept" "text/html,application/xhtml+xml"
@@ -481,9 +483,13 @@ let private readPage (response: HttpResponseMessage) (cancel: CancellationToken)
 /// How many pages are open at once, across everybody.
 let private turns = new SemaphoreSlim(4)
 
+/// And how many a service that sells lookups is asked at once. It takes its
+/// time over each - two seconds, or ten - but not over several together.
+let private paidTurns = new SemaphoreSlim(8)
+
 /// One GET, in turn: where it ended up after redirects, the status, and the
 /// body if it was a success. `None` when nothing answered. Never throws.
-let private get (url: string) (headers: (string * string) list) : Task<(Uri * int * string option) option> =
+let private getWithin (turns: SemaphoreSlim) (seconds: float) (url: string) (headers: (string * string) list) : Task<(Uri * int * string option) option> =
     task {
         do! turns.WaitAsync()
 
@@ -492,7 +498,7 @@ let private get (url: string) (headers: (string * string) list) : Task<(Uri * in
                 match Uri.TryCreate(url, UriKind.Absolute) with
                 | true, uri when uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps ->
                     // HttpClient's own timeout stops at the headers.
-                    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+                    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds seconds)
                     use request = new HttpRequestMessage(HttpMethod.Get, uri)
 
                     for name, value in headers do
@@ -514,6 +520,8 @@ let private get (url: string) (headers: (string * string) list) : Task<(Uri * in
         finally
             turns.Release() |> ignore
     }
+
+let private get = getWithin turns 20.
 
 /// The product a link points at, `None` when the page couldn't be opened or
 /// didn't say, and the address it led to - which is how a short link's Amazon
@@ -572,13 +580,13 @@ let lookUpService (canopyKey: string) (serpApiKey: string) (id: ProductId) : Tas
 
 let private askSerpApi (query: string) (key: string) (read: string -> 'a option) : Task<'a option * int> =
     task {
-        match! get $"https://serpapi.com/search.json?{query}&api_key={Uri.EscapeDataString key}" [ "Accept", "application/json" ] with
+        match! getWithin paidTurns 45. $"https://serpapi.com/search.json?{query}&api_key={Uri.EscapeDataString key}" [ "Accept", "application/json" ] with
         | Some(_, status, Some json) -> return read json, status
         | Some(_, status, None) -> return None, status
         | None -> return None, 0
     }
 
-/// The id of the product a word stands for at a store. Paid for, like
+/// The ids of the products a word may stand for at a store, likeliest first. Paid for, like
 /// `lookUpService`, and so is `walmartAisle`.
 let searchWalmart (key: string) (store: string) (item: string) =
     askSerpApi $"engine=walmart&query={Uri.EscapeDataString item}&store_id={Uri.EscapeDataString store}" key readWalmartSearch
