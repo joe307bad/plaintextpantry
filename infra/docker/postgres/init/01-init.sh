@@ -16,10 +16,13 @@ psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" <<'SQL'
 -- belong to, and the sync rules (infra/docker/powersync/sync-config.yaml) hand
 -- a device the rows of the pantries it is an approved member of.
 CREATE TABLE pantries (
-    id          uuid PRIMARY KEY,
-    user_id     text NOT NULL,
-    name        text NOT NULL,
-    created_at  timestamptz NOT NULL DEFAULT now()
+    id              uuid PRIMARY KEY,
+    user_id         text NOT NULL,
+    name            text NOT NULL,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    -- The Walmart it shops at: its number, and its address to show.
+    walmart_store   text NOT NULL DEFAULT '',
+    walmart_address text NOT NULL DEFAULT ''
 );
 
 -- One row per person in a pantry. Postgres only ever sees Keycloak subjects,
@@ -124,6 +127,21 @@ CREATE TABLE service_lookups (
     status      integer
 );
 CREATE INDEX service_lookups_service_at ON service_lookups (service, at);
+
+-- Where a pantry's home Walmart keeps each grocery, by its name in lower case:
+-- the aisle ('' when the store doesn't say) and the product that was gone by.
+-- Written by the server alone (Server/Aisles.fs), and synced like the rest.
+CREATE TABLE aisles (
+    id            uuid PRIMARY KEY,
+    pantry_id     uuid NOT NULL,
+    store_id      text NOT NULL,
+    item          text NOT NULL,
+    aisle         text NOT NULL,
+    product       text NOT NULL,
+    looked_up_at  timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (pantry_id, store_id, item)
+);
+CREATE INDEX aisles_store_item ON aisles (store_id, item);
 
 -- A menu is a grocery list's twin for recipes: a name, plus one
 -- menu_recipes row per recipe added (the same recipe may be added twice).

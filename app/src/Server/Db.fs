@@ -21,7 +21,11 @@ open Shared
 /// the caller's memberships (`decide`) before anything is applied.
 let private tables =
     Map
-        [ "pantries", [ "name", "text"; "created_at", "timestamptz" ]
+        [ "pantries",
+          [ "name", "text"
+            "created_at", "timestamptz"
+            "walmart_store", "text"
+            "walmart_address", "text" ]
           "pantry_members",
           [ "pantry_id", "uuid"
             "email", "text"
@@ -476,12 +480,24 @@ let cacheProduct (connectionString: string) (shop: string) (product: string) (na
         ()
     }
 
+/// Why a lookup may not be made.
+type Refusal =
+    /// The month's are gone.
+    | Spent of int64
+    /// The hour's are.
+    | ThisHour
+    /// The service said no lately: out of quota, or it didn't like the key.
+    | Resting
+    /// This has been asked twice today.
+    | AskedAlready
+
 /// Asks leave to spend one request of a lookup service, and writes it down as
 /// spent before it is made: a request that fails, or a server that dies half
 /// way through one, still counts. `Error` says why not:
 ///
 ///   - `limit` have been made in the last 31 days. Rolling, so it holds over
 ///     the service's own billing month whichever day that turns over;
+///   - `perHour` have been in the last hour;
 ///   - this product was asked about twice in the last day, so whatever is
 ///     wrong with it, asking again won't help;
 ///   - the service said it was out of quota (a day's pause) or didn't like the
@@ -489,7 +505,7 @@ let cacheProduct (connectionString: string) (shop: string) (product: string) (na
 ///
 /// One at a time per service, by an advisory lock, so two requests can't both
 /// be the last one allowed.
-let claimLookup (connectionString: string) (service: string) (limit: int) (shop: string) (product: string) : Task<Result<int64, string>> =
+let claimLookup (connectionString: string) (service: string) (limit: int) (perHour: int) (shop: string) (product: string) : Task<Result<int64, Refusal>> =
     task {
         use conn = new NpgsqlConnection(connectionString)
         do! conn.OpenAsync()
@@ -504,7 +520,8 @@ let claimLookup (connectionString: string) (service: string) (limit: int) (shop:
                 "SELECT count(*), "
                 + "count(*) FILTER (WHERE shop = @s AND product = @i AND at > now() - interval '1 day'), "
                 + "count(*) FILTER (WHERE (status IN (402, 429) AND at > now() - interval '1 day') "
-                + "OR (status IN (401, 403) AND at > now() - interval '1 hour')) "
+                + "OR (status IN (401, 403) AND at > now() - interval '1 hour')), "
+                + "count(*) FILTER (WHERE at > now() - interval '1 hour') "
                 + "FROM service_lookups WHERE service = @v AND at > now() - interval '31 days'",
                 conn,
                 tx
@@ -514,19 +531,21 @@ let claimLookup (connectionString: string) (service: string) (limit: int) (shop:
         param count "s" (Some shop)
         param count "i" (Some product)
 
-        let! spent, onThis, refusals =
+        let! spent, onThis, refusals, lately =
             task {
                 use! reader = count.ExecuteReaderAsync()
                 let! _ = reader.ReadAsync()
-                return reader.GetInt64 0, reader.GetInt64 1, reader.GetInt64 2
+                return reader.GetInt64 0, reader.GetInt64 1, reader.GetInt64 2, reader.GetInt64 3
             }
 
         if spent >= int64 limit then
-            return Error $"{spent} requests in 31 days, of {limit} allowed"
+            return Error(Spent spent)
         elif refusals > 0L then
-            return Error "paused: it refused us lately"
+            return Error Resting
         elif onThis >= 2L then
-            return Error "asked twice about this product today"
+            return Error AskedAlready
+        elif lately >= int64 perHour then
+            return Error ThisHour
         else
             use insert =
                 new NpgsqlCommand(
@@ -551,6 +570,148 @@ let settleLookup (connectionString: string) (id: int64) (status: int) : Task =
         use cmd = new NpgsqlCommand("UPDATE service_lookups SET status = @t WHERE id = @id", conn)
         cmd.Parameters.AddWithValue("t", status) |> ignore
         cmd.Parameters.AddWithValue("id", id) |> ignore
+        let! _ = cmd.ExecuteNonQueryAsync()
+        ()
+    }
+
+// ---------------------------------------------------------------------------
+// Aisles (Server/Aisles.fs)
+// ---------------------------------------------------------------------------
+
+/// How long an aisle is believed. Stores move things about, but not often.
+let private aisleLasts = "60 days"
+
+/// The pantries these grocery rows are in.
+let pantriesOfItems (connectionString: string) (ids: string list) : Task<Guid list> =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+        use cmd = new NpgsqlCommand("SELECT DISTINCT pantry_id FROM shopping_items WHERE id = ANY(@ids)", conn)
+        cmd.Parameters.AddWithValue("ids", ids |> List.map Guid.Parse |> Array.ofList) |> ignore
+        use! reader = cmd.ExecuteReaderAsync()
+        let found = ResizeArray<Guid>()
+
+        while reader.Read() do
+            found.Add(reader.GetGuid 0)
+
+        return List.ofSeq found
+    }
+
+/// The pantry's home store, and what is still to buy on its current list whose
+/// aisle there isn't known: each as `Aisle.key` has it, in list order. Nothing
+/// at all without a store. A name too long to be a grocery isn't one.
+let itemsWithoutAisles (connectionString: string) (pantry: Guid) : Task<string * string list> =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+
+        use cmd =
+            new NpgsqlCommand(
+                "SELECT p.walmart_store, i.name FROM pantries p "
+                + "JOIN shopping_items i ON i.pantry_id = p.id AND i.done = 0 AND i.group_id IS NULL "
+                + "AND i.list_id = (SELECT l.id FROM shopping_lists l WHERE l.pantry_id = p.id AND l.archived_at IS NULL "
+                + "ORDER BY l.created_at DESC, l.id LIMIT 1) "
+                + "WHERE p.id = @p AND p.walmart_store ~ '^[0-9]{1,6}$' ORDER BY i.created_at, i.id",
+                conn
+            )
+
+        cmd.Parameters.AddWithValue("p", pantry) |> ignore
+        let wanted = ResizeArray<string * string>()
+
+        do!
+            task {
+                use! reader = cmd.ExecuteReaderAsync()
+
+                while reader.Read() do
+                    wanted.Add(reader.GetString 0, Aisle.key (reader.GetString 1))
+            }
+
+        if wanted.Count = 0 then
+            return "", []
+        else
+            let store = fst wanted.[0]
+
+            use known =
+                new NpgsqlCommand(
+                    $"SELECT item FROM aisles WHERE pantry_id = @p AND store_id = @s AND looked_up_at > now() - interval '{aisleLasts}'",
+                    conn
+                )
+
+            known.Parameters.AddWithValue("p", pantry) |> ignore
+            known.Parameters.AddWithValue("s", store) |> ignore
+            let have = Collections.Generic.HashSet<string>()
+            use! reader = known.ExecuteReaderAsync()
+
+            while reader.Read() do
+                have.Add(reader.GetString 0) |> ignore
+
+            return
+                store,
+                wanted
+                |> Seq.map snd
+                |> Seq.filter (fun item -> item <> "" && item.Length <= 80 && not (have.Contains item))
+                |> Seq.distinct
+                |> List.ofSeq
+    }
+
+/// The pantry's home store, for one of its members; "" for anybody else, and
+/// when it has none.
+let homeStoreFor (connectionString: string) (userId: string) (pantry: Guid) : Task<string> =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+
+        use cmd =
+            new NpgsqlCommand(
+                "SELECT p.walmart_store FROM pantries p JOIN pantry_members m ON m.pantry_id = p.id "
+                + "WHERE p.id = @p AND m.user_id = @u AND m.status = @s AND p.walmart_store ~ '^[0-9]{1,6}$'",
+                conn
+            )
+
+        cmd.Parameters.AddWithValue("p", pantry) |> ignore
+        param cmd "u" (Some userId)
+        param cmd "s" (Some Pantry.Approved)
+        let! store = cmd.ExecuteScalarAsync()
+        return if isNull store then "" else string store
+    }
+
+/// Where any pantry last found this at the store: the aisle and the product.
+let knownAisle (connectionString: string) (store: string) (item: string) : Task<(string * string) option> =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+
+        use cmd =
+            new NpgsqlCommand(
+                "SELECT aisle, product FROM aisles WHERE store_id = @s AND item = @i "
+                + $"AND looked_up_at > now() - interval '{aisleLasts}' ORDER BY looked_up_at DESC LIMIT 1",
+                conn
+            )
+
+        param cmd "s" (Some store)
+        param cmd "i" (Some item)
+        use! reader = cmd.ExecuteReaderAsync()
+        let! found = reader.ReadAsync()
+        return if found then Some(reader.GetString 0, reader.GetString 1) else None
+    }
+
+let saveAisle (connectionString: string) (pantry: Guid) (store: string) (item: string) (aisle: string) (product: string) : Task =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+
+        use cmd =
+            new NpgsqlCommand(
+                "INSERT INTO aisles (id, pantry_id, store_id, item, aisle, product) VALUES (gen_random_uuid(), @p, @s, @i, @a, @n) "
+                + "ON CONFLICT (pantry_id, store_id, item) DO UPDATE SET aisle = EXCLUDED.aisle, product = EXCLUDED.product, looked_up_at = now()",
+                conn
+            )
+
+        cmd.Parameters.AddWithValue("p", pantry) |> ignore
+        param cmd "s" (Some store)
+        param cmd "i" (Some item)
+        param cmd "a" (Some aisle)
+        param cmd "n" (Some product)
         let! _ = cmd.ExecuteNonQueryAsync()
         ()
     }

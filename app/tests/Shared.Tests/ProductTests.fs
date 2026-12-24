@@ -152,3 +152,40 @@ let ``serpapi: a walmart product, priced and not`` () =
 
     """{"product_result":{"title":"Tajin","in_stock":false}}""" |> Product.readSerpApi |> Option.get |> is (Some "Tajin") None None
     Assert.Equal(None, Product.readSerpApi """{"error":"Invalid API key."}""")
+
+[<Fact>]
+let ``walmart search: the first result nobody paid for, sold by walmart`` () =
+    let json results = """{"organic_results":[""" + String.concat "," results + "]}"
+    let item id seller extra = $"""{{"us_item_id":"{id}","seller_name":"{seller}"{extra}}}"""
+    let paid = item 1 "Walmart.com" ""","sponsored":true"""
+    let other = item 2 "Somebody" ""
+    let gone = item 3 "Walmart.com" ""","out_of_stock":true"""
+    let good = item 4 "Walmart.com" ""","sponsored":false"""
+    Assert.Equal(Some(Some "4"), Product.readWalmartSearch (json [ paid; other; gone; good ]))
+    Assert.Equal(Some(Some "3"), Product.readWalmartSearch (json [ paid; other; gone ]))
+    Assert.Equal(Some(Some "1"), Product.readWalmartSearch (json [ other; paid ]))
+    Assert.Equal(Some None, Product.readWalmartSearch (json [ other ]))
+    Assert.Equal(Some None, Product.readWalmartSearch """{"error":"Walmart hasn't returned any results for this query."}""")
+    Assert.Equal(None, Product.readWalmartSearch "<html>")
+
+[<Fact>]
+let ``walmart aisle, given and not`` () =
+    Assert.Equal(Some("Milk", "A25"), Product.readWalmartAisle """{"product_result":{"title":"Milk","pickup_option":{"aisle":"A25"}}}""")
+    Assert.Equal(Some("Milk", ""), Product.readWalmartAisle """{"product_result":{"title":"Milk"}}""")
+    Assert.Equal(None, Product.readWalmartAisle """{"error":"x"}""")
+
+[<Fact>]
+let ``stores by zip, by words, and only american`` () =
+    let stores =
+        Product.readWalmartStores
+            """[{"store_id":"1","postal_code":"35007","address":"9085 Hwy 119"},
+                {"store_id":"2","postal_code":"35010","address":"2643 Highway 280, Alexander City, AL 35010"},
+                {"store_id":"3","postal_code":"94040","address":"600 Showers Dr, Mountain View, CA 94040"},
+                {"store_id":"3","postal_code":"06920","address":"Eje 2, MX","country":"MX"}]"""
+
+    let ids typed = Product.findStores stores typed |> List.map (fun s -> s.Id)
+    Assert.Equal<string list>([ "2"; "1" ], ids "35011")
+    Assert.Equal<string list>([ "3" ], ids "mountain view, ca")
+    Assert.Equal<string list>([], ids "99999")
+    Assert.Equal<string list>([], ids " ")
+    Assert.Equal("9085 Hwy 119, 35007", (fst stores.Head).Address)

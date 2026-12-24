@@ -12,6 +12,7 @@
     <Compile Include="Auth.fs" />
     <Compile Include="Db.fs" />
     <Compile Include="Product.fs" />
+    <Compile Include="Aisles.fs" />
     <Compile Include="Mcp.fs" />
     <Compile Include="Api.fs" />
     <Compile Include="Program.fs" />

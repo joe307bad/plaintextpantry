@@ -6,7 +6,8 @@ Recipes are plain text in [Cooklang](https://cooklang.org) (`@flour{2%cups}`,
 add a recipe to your groceries, or collect recipes onto a menu and see
 which ones the list already covers. A separate shopping list takes Amazon and
 other product links, looks up what each one is and costs, and adds them up, for
-a look over the week's purchases before making them. Everything works offline and syncs
+a look over the week's purchases before making them. Pick a home Walmart in the
+settings and groceries show the aisle they are in, and can be grouped by it. Everything works offline and syncs
 between devices when it can. An MCP endpoint lets an AI assistant read and
 edit your recipes and lists on your behalf.
 

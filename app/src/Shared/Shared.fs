@@ -57,6 +57,27 @@ module Note =
 module ShoppingList =
     let defaultName (date: DateTime) = sprintf "G-%02d%02d" date.Month date.Day
 
+/// A Walmart to be the pantry's home store.
+type Store =
+    { Id: string
+      Address: string }
+
+/// Where the home store keeps a grocery. The server looks an item up by name
+/// once and remembers it, so the name is what the two are matched by.
+module Aisle =
+    let key (item: string) = item.Trim().ToLowerInvariant()
+
+    /// What aisles are put in order by: "A9" before "A13", and an item with
+    /// none after them all.
+    let order (aisle: string) =
+        let isDigit c = c >= '0' && c <= '9'
+        let letters = aisle |> Seq.takeWhile (isDigit >> not) |> Seq.map string |> String.concat ""
+
+        let digits =
+            aisle |> Seq.skip letters.Length |> Seq.takeWhile isDigit |> Seq.map string |> String.concat ""
+
+        (if aisle = "" then 1 else 0), letters, (if digits = "" || digits.Length > 6 then 0 else int digits), aisle
+
 /// The "Shopping list" page: links to things to buy, looked over at the end
 /// of the week. The server opens each link and fills in the name and price.
 module Purchase =
@@ -343,6 +364,26 @@ module Codec =
               Email = get.Required.Field "email" Decode.string
               Name = get.Required.Field "name" Decode.string })
 
+    let encodeStores (stores: Store list) =
+        stores
+        |> List.map (fun s -> Encode.object [ "id", Encode.string s.Id; "address", Encode.string s.Address ])
+        |> Encode.list
+
+    let decodeStores: Decoder<Store list> =
+        Decode.list (
+            Decode.object (fun get ->
+                { Id = get.Required.Field "id" Decode.string
+                  Address = get.Required.Field "address" Decode.string })
+        )
+
+    /// A pantry, and the groceries to find in its home store.
+    let encodeAisleLookup (pantry: string) (items: string list) =
+        Encode.object [ "pantry", Encode.string pantry; "items", items |> List.map Encode.string |> Encode.list ]
+
+    let decodeAisleLookup: Decoder<string * string list> =
+        Decode.object (fun get ->
+            get.Required.Field "pantry" Decode.string, get.Required.Field "items" (Decode.list Decode.string))
+
     let encodeCrudOp (op: CrudOp) =
         Encode.object
             [ "op", Encode.string op.Op
@@ -385,6 +426,10 @@ module Usage =
 module Route =
     let syncCredentials = "/api/sync/credentials"
     let upload = "/api/sync/upload"
+    /// Walmarts by ZIP code or address: `?q=`.
+    let walmartStores = "/api/walmart/stores"
+    /// Asks for the aisles of some groceries.
+    let aisles = "/api/aisles"
     /// What a tap on Sync saw when it didn't land, for the server log.
     let syncReport = "/api/sync/report"
     /// Browser navigations (not fetches): start the OIDC login / end the session.

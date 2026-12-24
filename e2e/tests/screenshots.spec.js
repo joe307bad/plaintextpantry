@@ -139,6 +139,69 @@ test('shopping list: add, edit, cross off, remove, archive', async ({ page }) =>
   await expect(page.getByRole('button', { name: 'Undo' })).toHaveCount(0);
 });
 
+test('home Walmart: aisles, change, remove', async ({ page }) => {
+  await page.goto('/');
+  await synced(page);
+  await page.goto('/groceries');
+  const aisles = page.locator('[aria-label^="Aisle "]');
+  await expect(aisles.first()).toBeVisible();
+  // Under their aisles, in order, and still so after a reload.
+  await page.getByLabel('Group by aisle').check();
+  const headings = page.locator('section button[aria-expanded]');
+  const names = ['Aisle A5', 'Aisle A9', 'Aisle A13', 'Aisle A25', 'Aisle A27', 'Aisle AP6', 'No aisle'];
+  const shown = async () => (await headings.locator('span:first-child').allTextContents()).map((h) => h.replace(/ \(\d+\)$/, ''));
+  const all = await shown();
+  expect(all).toEqual(names.filter((n) => all.includes(n)));
+  expect(all.length).toBeGreaterThan(3);
+
+  // Shutting one hides its items; so does its box, which checks none of them.
+  const potatoes = page.getByText('700 g baby potatoes');
+  const heading = page.getByRole('button', { name: /Aisle A13/ });
+  await heading.click();
+  await expect(potatoes).toHaveCount(0);
+  await heading.click();
+  await expect(potatoes).toBeVisible();
+  await page.getByLabel('Done with Aisle A13').check();
+  await expect(potatoes).toHaveCount(0);
+  await expect(heading.locator('span').first()).toHaveClass(/line-through/);
+  await expect(page.getByRole('button', { name: 'Undo' })).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByLabel('Done with Aisle A13')).toBeChecked();
+  await expect(potatoes).toHaveCount(0);
+  await page.getByLabel('Done with Aisle A13').uncheck();
+  await expect(potatoes).toBeVisible();
+  await page.getByLabel('Group by aisle').uncheck();
+  await expect(headings).toHaveCount(0);
+
+  await page.goto(`/recipe/${featuredRecipeId}`);
+  await expect(page.locator('[aria-label="Aisle A9"]')).toBeVisible();
+  await expect(page.getByText('not looked up').first()).toBeVisible();
+  const asked = page.waitForRequest('**/api/aisles');
+  await page.getByRole('button', { name: 'Retry missing' }).click();
+  expect((await asked).postDataJSON().items).not.toContain('bread flour');
+  await expect(page.getByText(/Aisles show up as/)).toBeVisible();
+
+  await page.goto('/settings');
+  await expect(page.getByText('100 Main St, Springfield')).toBeVisible();
+  await page.getByRole('button', { name: 'Change' }).click();
+  const zip = page.getByLabel('ZIP code, or city and state');
+  await zip.fill('00000');
+  await zip.press('Enter');
+  await expect(page.getByText('No Walmart found there.')).toBeVisible();
+  await zip.fill('62701');
+  await page.getByRole('button', { name: 'Find' }).click();
+  await expect(page.getByRole('button', { name: /200 Lake Rd/ })).toBeVisible();
+  await page.getByRole('button', { name: /200 Lake Rd/ }).click();
+  await expect(page.getByText('200 Lake Rd, Springfield, IL 62702')).toBeVisible();
+
+  // The aisles were the other store's.
+  await page.getByRole('button', { name: 'Remove', exact: true }).first().click();
+  await expect(page.getByRole('button', { name: 'Pick a Walmart' })).toBeVisible();
+  await page.goto('/groceries');
+  await expect(page.getByText('700 g baby potatoes')).toBeVisible();
+  await expect(aisles).toHaveCount(0);
+});
+
 test('menu', async ({ page }) => {
   await page.goto('/');
   await synced(page);

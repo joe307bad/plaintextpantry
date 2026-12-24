@@ -152,6 +152,9 @@ const shoppingItems = [
   { name: 'olive oil', quantity: '1', unit: 'bottle', done: 1, by: SAM },
 ];
 
+/// Where the household's Walmart keeps some of them, as the server found out.
+const aisles = { 'baby potatoes': 'A13', 'broccoli': 'AP6', 'bread flour': 'A9', 'buttermilk': 'A25', 'coffee beans': 'A27', 'lemon': 'A5' };
+
 /// The current shopping list: links, as the server leaves them once it has
 /// opened each one - priced, crossed off, still being looked up, and one from a
 /// shop that wouldn't answer.
@@ -174,6 +177,11 @@ const menuEntries = [
 const iso = (now, daysAgo, minutes = 0) =>
   new Date(now.getTime() - daysAgo * 86400000 + minutes * 60000).toISOString();
 
+export const stores = [
+  { id: '100', address: '100 Main St, Springfield, IL 62701' },
+  { id: '200', address: '200 Lake Rd, Springfield, IL 62702' },
+];
+
 const twoDigit = (n) => String(n).padStart(2, '0');
 
 /// Every row the app will see, in PowerSync's shape: a table, an id and the
@@ -186,6 +194,8 @@ export function rows(now = new Date()) {
     user_id: SAM,
     name: 'Maple Street',
     created_at: iso(now, 60),
+    walmart_store: '100',
+    walmart_address: '100 Main St, Springfield, IL 62701',
   });
 
   put('pantry_members', 'c3000000-0000-4000-8000-000000000001', {
@@ -246,6 +256,15 @@ export function rows(now = new Date()) {
       unit: item.unit,
       done: item.done,
       created_at: iso(now, 2, i),
+    });
+  });
+
+  Object.entries(aisles).forEach(([item, aisle], i) => {
+    put('aisles', `5c000000-0000-4000-8000-${twoDigit(i).padStart(12, '0')}`, {
+      pantry_id: PANTRY,
+      store_id: '100',
+      item,
+      aisle,
     });
   });
 

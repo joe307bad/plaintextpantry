@@ -144,6 +144,16 @@ type NewShoppingItem =
       Quantity: string
       Unit: string }
 
+/// Rows a tool put on the grocery list, as the upload that would have made
+/// them: what `Aisles.refreshAfter` goes by.
+let private putItems (ids: Guid list) : Shared.CrudOp list =
+    ids
+    |> List.map (fun id ->
+        { Op = "PUT"
+          Table = "shopping_items"
+          Id = string id
+          Data = Map.empty })
+
 let private recipe (tags: string list) (r: Db.RecipeRow) =
     { Id = string r.Id
       Title = r.Title
@@ -481,6 +491,7 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
                     listId
                     (items |> List.map (fun i -> i.Name, (i.Quantity |> Option.ofObj |> Option.defaultValue ""), (i.Unit |> Option.ofObj |> Option.defaultValue "")))
 
+            Aisles.refreshAfter config (putItems ids)
             let! rows = Db.listShoppingItems cs user.Id listId
             let! recipes = recipeIngredients ()
             return rows |> List.filter (fun r -> List.contains r.Id ids) |> List.map (item recipes)
@@ -572,14 +583,14 @@ type PantryTools(config: Config, http: IHttpContextAccessor) =
                 let ingredients = ingredientsOf r.Body
 
                 if not ingredients.IsEmpty && not (allIngredientsPresent items r.Body) then
-                    let! _ =
+                    let! ids =
                         Db.insertShoppingItems
                             cs
                             user.Id
                             listId
                             (ingredients |> List.map (fun i -> i.Name, quantityText i.Quantity, defaultArg i.Unit ""))
 
-                    ()
+                    Aisles.refreshAfter config (putItems ids)
 
                 let! items = Db.listShoppingItems cs user.Id listId
 

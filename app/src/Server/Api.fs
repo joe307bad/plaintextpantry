@@ -68,10 +68,11 @@ let private buy (config: Config) (id: Product.ProductId) : System.Threading.Task
         let cs = config.ConnectionString
         let shop, product = Product.key id
 
-        let service, key, limit =
+        // SerpApi's free plan allows 50 an hour as well.
+        let service, key, limit, perHour =
             match id with
-            | Product.Amazon _ -> "canopy", config.CanopyApiKey, config.CanopyLimit
-            | Product.Walmart _ -> "serpapi", config.SerpApiKey, config.SerpApiLimit
+            | Product.Amazon _ -> "canopy", config.CanopyApiKey, config.CanopyLimit, Int32.MaxValue
+            | Product.Walmart _ -> "serpapi", config.SerpApiKey, config.SerpApiLimit, 48
 
         if key = "" then
             return None
@@ -82,9 +83,9 @@ let private buy (config: Config) (id: Product.ProductId) : System.Threading.Task
                 match! Db.cachedProduct cs shop product with
                 | Some p when p.Age < TimeSpan.FromHours 24. -> return Some(remembered p)
                 | _ ->
-                    match! Db.claimLookup cs service limit shop product with
+                    match! Db.claimLookup cs service limit perHour shop product with
                     | Error reason ->
-                        eprintfn "product: not asking %s about %s %s: %s" service shop product reason
+                        eprintfn "product: not asking %s about %s %s: %A" service shop product reason
                         return None
                     | Ok claim ->
                         let! found, status = Product.lookUpService config.CanopyApiKey config.SerpApiKey id
@@ -203,7 +204,39 @@ let private upload (config: Config) : HttpHandler =
                 let! applied = Db.applyCrud config.ConnectionString user ops
                 Server.Usage.changes config "app" (counted applied)
                 lookUpPurchases config applied
+                Aisles.refreshAfter config applied
                 return! Successful.NO_CONTENT next ctx
+        }
+
+/// Walmarts to pick a home store from, by ZIP code or address.
+let private walmartStores : HttpHandler =
+    fun next ctx ->
+        task {
+            let typed = ctx.TryGetQueryStringValue "q" |> Option.defaultValue ""
+            let! stores = Product.walmartStores ()
+
+            if stores.IsEmpty then
+                return! ServerErrors.SERVICE_UNAVAILABLE "No store list" next ctx
+            else
+                return! json (Codec.encodeStores (Product.findStores stores typed)) next ctx
+        }
+
+/// Looks up the aisles of a recipe's ingredients. Answered at once; they sync
+/// down as they are found.
+let private lookUpAisles (config: Config) : HttpHandler =
+    fun next ctx ->
+        task {
+            let user = (Auth.currentUser ctx).Value
+            let! body = ctx.ReadBodyFromRequestAsync()
+
+            match Decode.fromString Codec.decodeAisleLookup body with
+            | Error err -> return! RequestErrors.BAD_REQUEST err next ctx
+            | Ok(pantry, items) ->
+                match Guid.TryParse(pantry: string) with
+                | true, pantry ->
+                    Aisles.retry config user pantry items
+                    return! Successful.NO_CONTENT next ctx
+                | _ -> return! RequestErrors.BAD_REQUEST "Bad pantry" next ctx
         }
 
 /// One page visit, from the browser that opened it.
@@ -256,6 +289,8 @@ let handler (config: Config) : HttpHandler =
           GET >=> route Route.me >=> Auth.me
           GET >=> route Route.syncCredentials >=> Auth.requireUser >=> syncCredentials config
           POST >=> route Route.upload >=> Auth.requireUser >=> upload config
+          GET >=> route Route.walmartStores >=> Auth.requireUser >=> walmartStores
+          POST >=> route Route.aisles >=> Auth.requireUser >=> lookUpAisles config
           POST >=> route Route.syncReport >=> Auth.requireUser >=> syncReport
           POST >=> route Route.pageview >=> pageview config
           subRoute "/api" (RequestErrors.NOT_FOUND "Not found") ]

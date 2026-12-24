@@ -289,6 +289,89 @@ let private readService (path: string list) (priceName: string) (amountName: str
     with :? JsonException ->
         None
 
+let private parsed (json: string) (read: JsonElement -> 'a option) : 'a option =
+    try
+        use doc = JsonDocument.Parse json
+        if doc.RootElement.ValueKind = JsonValueKind.Object then read doc.RootElement else None
+    with :? JsonException ->
+        None
+
+let private child (name: string) (kind: JsonValueKind) (e: JsonElement) =
+    match e.TryGetProperty name with
+    | true, v when v.ValueKind = kind -> Some v
+    | _ -> None
+
+/// The product a search of a store's shelves was about: `Some None` when it
+/// found nothing. The first few are whoever paid to be, and "garlic" is not
+/// garlic powder, so the first that didn't, sold by Walmart itself.
+let readWalmartSearch (json: string) : string option option =
+    parsed json (fun root ->
+        let results =
+            match child "organic_results" JsonValueKind.Array root with
+            | Some results -> results.EnumerateArray() |> Seq.filter (fun r -> r.ValueKind = JsonValueKind.Object) |> List.ofSeq
+            | None -> []
+
+        let isTrue (name: string) (r: JsonElement) = (child name JsonValueKind.True r).IsSome
+        let ofWalmart r = property "seller_name" r = Some "Walmart.com"
+
+        [ fun r -> ofWalmart r && not (isTrue "sponsored" r) && not (isTrue "out_of_stock" r)
+          fun r -> ofWalmart r && not (isTrue "sponsored" r)
+          ofWalmart ]
+        |> List.tryPick (fun suits -> results |> List.filter suits |> List.tryPick (property "us_item_id"))
+        |> Some)
+
+/// A product's name, and the aisle the store has it in ("" when it isn't said).
+let readWalmartAisle (json: string) : (string * string) option =
+    parsed json (fun root ->
+        child "product_result" JsonValueKind.Object root
+        |> Option.map (fun product ->
+            property "title" product |> Option.bind text |> Option.defaultValue "",
+            child "pickup_option" JsonValueKind.Object product
+            |> Option.bind (property "aisle")
+            |> Option.bind text
+            |> Option.filter (fun aisle -> aisle.Length <= 12)
+            |> Option.defaultValue ""))
+
+/// SerpApi's list of Walmarts, the American ones: the others are numbered
+/// from the same numbers, so an id would no longer say which was meant.
+let readWalmartStores (json: string) : (Shared.Store * string) list =
+    try
+        use doc = JsonDocument.Parse json
+
+        [ for s in doc.RootElement.EnumerateArray() do
+              match property "store_id" s, property "address" s, property "postal_code" s with
+              | Some id, Some address, Some zip when (property "country" s |> Option.defaultValue "US") = "US" ->
+                  let address = if address.Contains zip then address else $"{address}, {zip}"
+                  yield { Shared.Store.Id = id; Shared.Store.Address = address }, zip
+              | _ -> () ]
+        |> List.distinctBy (fun (s, _) -> s.Id)
+    with :? JsonException ->
+        []
+
+/// The stores somebody means: nearest by number to a ZIP code, which is
+/// roughly nearest, or with every word typed in the address.
+let findStores (stores: (Shared.Store * string) list) (typed: string) : Shared.Store list =
+    let typed = typed.Trim()
+
+    if Regex.IsMatch(typed, "^[0-9]{5}$") then
+        stores
+        |> List.filter (fun (_, zip) -> zip.Length = 5 && zip.[..2] = typed.[..2] && Seq.forall Char.IsAsciiDigit zip)
+        |> List.sortBy (fun (_, zip) -> abs (int zip - int typed))
+        |> List.truncate 10
+        |> List.map fst
+    else
+        let words = typed.ToLowerInvariant().Split([| ' '; ',' |], StringSplitOptions.RemoveEmptyEntries)
+
+        if words.Length = 0 then
+            []
+        else
+            stores
+            |> List.filter (fun (s, _) ->
+                let address = s.Address.ToLowerInvariant()
+                words |> Array.forall address.Contains)
+            |> List.truncate 10
+            |> List.map fst
+
 let readCanopy = readService [ "data"; "amazonProduct" ] "price" "value"
 let readSerpApi = readService [ "product_result" ] "price_map" "price"
 
@@ -485,4 +568,40 @@ let lookUpService (canopyKey: string) (serpApiKey: string) (id: ProductId) : Tas
                 return product, status
             | Some(_, status, None) -> return None, status
             | None -> return None, 0
+    }
+
+let private askSerpApi (query: string) (key: string) (read: string -> 'a option) : Task<'a option * int> =
+    task {
+        match! get $"https://serpapi.com/search.json?{query}&api_key={Uri.EscapeDataString key}" [ "Accept", "application/json" ] with
+        | Some(_, status, Some json) -> return read json, status
+        | Some(_, status, None) -> return None, status
+        | None -> return None, 0
+    }
+
+/// The id of the product a word stands for at a store. Paid for, like
+/// `lookUpService`, and so is `walmartAisle`.
+let searchWalmart (key: string) (store: string) (item: string) =
+    askSerpApi $"engine=walmart&query={Uri.EscapeDataString item}&store_id={Uri.EscapeDataString store}" key readWalmartSearch
+
+let walmartAisle (key: string) (store: string) (product: string) =
+    askSerpApi
+        $"engine=walmart_product&product_id={Uri.EscapeDataString product}&store_id={Uri.EscapeDataString store}"
+        key
+        readWalmartAisle
+
+let mutable private stores: (DateTime * (Shared.Store * string) list) option = None
+
+/// Every Walmart, kept for a week. The list is free, and needs no key.
+let walmartStores () : Task<(Shared.Store * string) list> =
+    task {
+        match stores with
+        | Some(at, known) when DateTime.UtcNow - at < TimeSpan.FromDays 7. -> return known
+        | _ ->
+            match! get "https://serpapi.com/walmart-stores.json" [ "Accept", "application/json" ] with
+            | Some(_, _, Some json) when not (readWalmartStores json).IsEmpty ->
+                let found = readWalmartStores json
+                stores <- Some(DateTime.UtcNow, found)
+                return found
+            // An old list is as good as a new one, near enough.
+            | _ -> return stores |> Option.map snd |> Option.defaultValue []
     }

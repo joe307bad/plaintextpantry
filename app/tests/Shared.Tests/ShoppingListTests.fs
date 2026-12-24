@@ -96,3 +96,10 @@ let ``a menu entry says who added it and whether the list covers it`` () =
     Assert.Equal("(Added by Joe)", entryNote (Some "Joe") false)
     Assert.Equal("(in shopping list)", entryNote None true)
     Assert.Equal("", entryNote None false)
+
+[<Fact>]
+let ``aisles go by number, and nowhere goes last`` () =
+    Assert.Equal<string list>(
+        [ "A9"; "A13"; "A25"; "AP6"; "G"; "" ],
+        [ "A25"; ""; "G"; "A9"; "AP6"; "A13" ] |> List.sortBy Aisle.order
+    )

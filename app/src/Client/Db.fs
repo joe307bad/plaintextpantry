@@ -17,7 +17,20 @@ type Pantry =
     { id: string
       user_id: string
       name: string
-      created_at: string }
+      created_at: string
+      /// The Walmart it shops at, "" for none, and that store's address.
+      walmart_store: string
+      walmart_address: string }
+
+/// Row shape of the local `aisles` table: where a store keeps a grocery, by
+/// `Shared.Aisle.key` of its name. The server's to write; `aisle` is "" when
+/// the store doesn't say.
+type AisleRow =
+    { id: string
+      pantry_id: string
+      store_id: string
+      item: string
+      aisle: string }
 
 /// Row shape of the local `pantry_members` table: one row per person in a
 /// pantry, the owner included. `status` is `Shared.Pantry.Pending` until the
@@ -207,6 +220,25 @@ module private Api =
             | Error err -> return failwithf "Bad credentials response: %s" err
         }
 
+    let findStores (typed: string) =
+        promise {
+            let! response = fetch (Route.walmartStores + "?q=" + JS.encodeURIComponent typed) [] |> Promise.bind ensureOk
+            let! body = response.text ()
+
+            match Decode.fromString Codec.decodeStores body with
+            | Ok stores -> return stores
+            | Error err -> return failwithf "Bad stores response: %s" err
+        }
+
+    let lookUpAisles (pantryId: string) (items: string list) =
+        fetch
+            Route.aisles
+            [ Method HttpMethod.POST
+              requestHeaders [ ContentType "application/json" ]
+              Body(BodyInit.Case3(Encode.toString 0 (Codec.encodeAisleLookup pantryId items))) ]
+        |> Promise.bind ensureOk
+        |> Promise.map ignore
+
     /// One page visit, counted for the usage dashboard. Fire-and-forget and
     /// silent: a counter is not worth a failed navigation, a retry or a line
     /// in the console on a flaky connection, and the server holds the key
@@ -266,7 +298,14 @@ let private nowIso () : string = jsNative
 let db =
     database
         "plaintextpantry.sqlite"
-        [ "pantries", [ "user_id", column.text; "name", column.text; "created_at", column.text ]
+        [ "pantries",
+          [ "user_id", column.text
+            "name", column.text
+            "created_at", column.text
+            "walmart_store", column.text
+            "walmart_address", column.text ]
+          "aisles",
+          [ "pantry_id", column.text; "store_id", column.text; "item", column.text; "aisle", column.text ]
           "pantry_members",
           [ "pantry_id", column.text
             "user_id", column.text
@@ -1140,7 +1179,10 @@ let deleteTag (id: string) =
 /// device can name what it is waiting for). Oldest first, which puts the
 /// user's own - made for them at their first sync - at the head.
 let watchPantries (onChange: Pantry list -> unit) =
-    let sql = "SELECT id, user_id, name, created_at FROM pantries ORDER BY created_at, id"
+    let sql =
+        "SELECT id, user_id, name, created_at, COALESCE(walmart_store, '') AS walmart_store, "
+        + "COALESCE(walmart_address, '') AS walmart_address FROM pantries ORDER BY created_at, id"
+
     let query = db.query<Pantry> {| sql = sql; parameters = [||] |}
 
     query.watch().registerListener
@@ -1164,6 +1206,66 @@ let watchPantryMembers (onChange: PantryMember list -> unit) =
             member _.onData(rows) = onChange (List.ofArray rows)
             member _.onError(err) = JS.console.error ("watch pantry members", err) }
     |> ignore
+
+/// Live aisles, every store's. The UI picks out the home store's.
+let watchAisles (onChange: AisleRow list -> unit) =
+    let query =
+        db.query<AisleRow> {| sql = "SELECT id, pantry_id, store_id, item, aisle FROM aisles"; parameters = [||] |}
+
+    query.watch().registerListener
+        { new WatchedQueryListener<AisleRow> with
+            member _.onData(rows) = onChange (List.ofArray rows)
+            member _.onError(err) = JS.console.error ("watch aisles", err) }
+    |> ignore
+
+/// Walmarts near a ZIP code, or by address. Needs a connection, unlike nearly
+/// everything else.
+let findStores (typed: string) = Api.findStores typed
+
+/// Asks the server to find these in the home store, by name; the aisles sync
+/// down as it does. Needs a connection too.
+let lookUpAisles (pantryId: string) (items: string list) = Api.lookUpAisles pantryId items
+
+/// How the grocery list is laid out on this device. Aisles are folded and
+/// crossed out by the items in them, so one that gets something new is open
+/// again, and next week's list starts afresh.
+type AisleView =
+    { Grouped: bool
+      Folded: Set<string>
+      Crossed: Set<string> }
+
+module AisleView =
+    let private key = "ptp.aisles"
+    let private ids = Decode.list Decode.string |> Decode.map Set.ofList
+
+    let private decoder: Decoder<AisleView> =
+        Decode.object (fun get ->
+            { Grouped = get.Required.Field "grouped" Decode.bool
+              Folded = get.Required.Field "folded" ids
+              Crossed = get.Required.Field "crossed" ids })
+
+    let load () =
+        let none = { Grouped = false; Folded = Set.empty; Crossed = Set.empty }
+
+        match Browser.WebStorage.localStorage.getItem key with
+        | null -> none
+        | json -> Decode.fromString decoder json |> Result.defaultValue none
+
+    let save (view: AisleView) =
+        let ids (set: Set<string>) = set |> Set.toList |> List.map Encode.string |> Encode.list
+
+        Browser.WebStorage.localStorage.setItem (
+            key,
+            Encode.toString 0 (Encode.object [ "grouped", Encode.bool view.Grouped; "folded", ids view.Folded; "crossed", ids view.Crossed ])
+        )
+
+/// Makes a store the pantry's home Walmart, or with a blank one leaves it
+/// without. The owner's to do, like renaming it.
+let setHomeStore (pantryId: string) (store: Store) =
+    db.execute (
+        "UPDATE pantries SET walmart_store = ?, walmart_address = ? WHERE id = ?",
+        [| store.Id; store.Address; pantryId |]
+    )
 
 /// Renames the pantry. Only its owner may, which the server enforces; the UI
 /// only offers it to them.

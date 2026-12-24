@@ -110,6 +110,13 @@ let private forgetTyping =
         document.body.appendChild frame |> ignore
         frame.remove ())
 
+/// Looking for a home Walmart on the settings page: what is typed, and what it
+/// found - `None` until it has been asked, and while it is being.
+type StoreSearch =
+    { Typed: string
+      Searching: bool
+      Found: Shared.Store list option }
+
 /// Who is signed in. Data only starts syncing once we know.
 type Session =
     | Checking
@@ -126,6 +133,7 @@ type Synced =
       ShoppingItems: ShoppingItem list
       PurchaseLists: PurchaseList list
       Purchases: Purchase list
+      Aisles: AisleRow list
       Menus: Menu list
       MenuRecipes: MenuRecipe list
       MenuSides: MenuSide list
@@ -146,6 +154,12 @@ type Model =
       PurchaseLists: PurchaseList list
       /// Every list's links; `currentPurchaseList` picks out the ones on screen.
       Purchases: Purchase list
+      /// Where each grocery is kept, at whichever stores have been the home one.
+      Aisles: AisleRow list
+      /// Whether groceries are under their aisles, and which aisles are shut.
+      AisleView: Db.AisleView
+      /// `Some` while a home Walmart is being picked.
+      StoreSearch: StoreSearch option
       /// The blank "Paste a product link" row.
       NewPurchase: string
       EditingPurchase: PurchaseEdit option
@@ -271,6 +285,24 @@ type Msg =
     | ShoppingItemsChanged of ShoppingItem list
     | PurchaseListsChanged of PurchaseList list
     | PurchasesChanged of Purchase list
+    | AislesChanged of AisleRow list
+    | ToggleGroupByAisle
+    /// Shuts or opens the aisle with these items in it.
+    | FoldAisle of itemIds: string list * folded: bool
+    /// Crosses an aisle's heading out and shuts it, or the reverse. The items
+    /// are left as they are.
+    | CrossAisle of itemIds: string list * crossed: bool
+    /// Has the server look for these in the home store.
+    | LookUpAisles of pantryId: string * items: string list
+    | AislesAskedFor of ok: bool
+    | StartStoreSearch
+    | StoreSearchChanged of string
+    | SearchStores
+    /// `None` when they couldn't be asked for.
+    | StoresFound of Shared.Store list option
+    | CancelStoreSearch
+    /// A blank one is having none.
+    | PickStore of Shared.Store
     | NewPurchaseChanged of string
     | AddPurchase
     | SetPurchaseDone of id: string * isDone: bool
@@ -473,6 +505,7 @@ let private startSync () =
           Cmd.ofEffect (fun dispatch -> Db.watchShoppingItems (ShoppingItemsChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchPurchaseLists (PurchaseListsChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchPurchases (PurchasesChanged >> dispatch))
+          Cmd.ofEffect (fun dispatch -> Db.watchAisles (AislesChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchMenus (MenusChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchMenuRecipes (MenuRecipesChanged >> dispatch))
           Cmd.ofEffect (fun dispatch -> Db.watchMenuSides (MenuSidesChanged >> dispatch))
@@ -513,6 +546,9 @@ let init () =
       ShoppingItems = []
       PurchaseLists = []
       Purchases = []
+      Aisles = []
+      AisleView = Db.AisleView.load ()
+      StoreSearch = None
       NewPurchase = ""
       EditingPurchase = None
       PendingPurchaseRemove = None
@@ -554,6 +590,7 @@ let init () =
           ShoppingItems = []
           PurchaseLists = []
           Purchases = []
+          Aisles = []
           Menus = []
           MenuRecipes = []
           MenuSides = []
@@ -680,6 +717,7 @@ let private refresh (model: Model) =
                 NewPurchase = ""
                 EditingPurchase = None
                 PendingPurchaseRemove = None
+                StoreSearch = None
                 NewTag = ""
                 NewSides = Map.empty
                 EditingItem = None
@@ -697,6 +735,7 @@ let private refresh (model: Model) =
         PurchaseLists =
             refilled (fun (l: PurchaseList) -> l.id) (fun l -> l.pantry_id) pantry model.PurchaseLists synced.PurchaseLists
         Purchases = refilled (fun (p: Purchase) -> p.id) (fun p -> p.pantry_id) pantry model.Purchases synced.Purchases
+        Aisles = inPantry pantry (fun (a: AisleRow) -> a.pantry_id) synced.Aisles
         Menus = refilled (fun (m: Menu) -> m.id) (fun m -> m.pantry_id) pantry model.Menus synced.Menus
         MenuRecipes =
             refilled (fun (e: MenuRecipe) -> e.id) (fun e -> e.pantry_id) pantry model.MenuRecipes synced.MenuRecipes
@@ -884,6 +923,32 @@ type private Quantity = Cooklang.Quantity
 let private ingredientsOf (recipe: Recipe) =
     Cooklang.ingredients (Cooklang.parse recipe.body).Recipe
 
+/// Where the current pantry's home store keeps things, by `Aisle.key`: "" for
+/// what was looked up and has no aisle. Empty without a home store.
+let private homeAisles (model: Model) =
+    match currentPantry model with
+    | Some pantry when pantry.walmart_store <> "" ->
+        model.Aisles
+        |> List.filter (fun a -> a.store_id = pantry.walmart_store)
+        |> List.map (fun a -> a.item, a.aisle)
+        |> Map.ofList
+    | _ -> Map.empty
+
+let private mark (ids: string list) (on: bool) (set: Set<string>) =
+    if on then Set.union set (Set.ofList ids) else Set.difference set (Set.ofList ids)
+
+/// Lays the grocery list out so, and keeps it on this device - without the
+/// items that have gone since.
+let private setAisleView (view: Db.AisleView) (model: Model) =
+    let here = model.ShoppingItems |> List.map (fun i -> i.id) |> Set.ofList
+
+    let view =
+        { view with
+            Folded = Set.intersect view.Folded here
+            Crossed = Set.intersect view.Crossed here }
+
+    { model with AisleView = view }, Cmd.ofEffect (fun _ -> Db.AisleView.save view)
+
 /// Puts a recipe's ingredients on the list, shown at once and persisted
 /// after. The recipe is in the current pantry, so the list is too.
 let private addToShoppingList (recipe: Recipe) (model: Model) =
@@ -981,6 +1046,7 @@ let private updateModel msg model =
             Grouping = None
             EditingPurchase = None
             PendingPurchaseRemove = None
+            StoreSearch = None
             MenuOpen = false },
         synced
     // Each query holds every pantry's rows; the model keeps those and shows
@@ -1019,6 +1085,11 @@ let private updateModel msg model =
         { model with
             Synced = { model.Synced with Purchases = purchases }
             Purchases = inPantry model.Pantry (fun (p: Purchase) -> p.pantry_id) purchases },
+        Cmd.none
+    | AislesChanged aisles ->
+        { model with
+            Synced = { model.Synced with Aisles = aisles }
+            Aisles = inPantry model.Pantry (fun (a: AisleRow) -> a.pantry_id) aisles },
         Cmd.none
     | MenusChanged menus ->
         { model with
@@ -1515,6 +1586,55 @@ let private updateModel msg model =
             model, Cmd.batch [ fireAndForget (Db.renamePantry pantry.id name); showToast; forgetTyping ]
         // Nothing typed, or nothing changed: the field just closes.
         | _ -> { model with PantryNameEdit = None }, forgetTyping
+    | ToggleGroupByAisle -> setAisleView { model.AisleView with Grouped = not model.AisleView.Grouped } model
+    | FoldAisle(ids, folded) ->
+        setAisleView { model.AisleView with Folded = mark ids folded model.AisleView.Folded } model
+    | CrossAisle(ids, crossed) ->
+        setAisleView
+            { model.AisleView with
+                Folded = mark ids crossed model.AisleView.Folded
+                Crossed = mark ids crossed model.AisleView.Crossed }
+            model
+    | LookUpAisles(pantryId, items) ->
+        model,
+        Cmd.OfPromise.either (Db.lookUpAisles pantryId) items (fun () -> AislesAskedFor true) (fun err ->
+            console.error err
+            AislesAskedFor false)
+    | AislesAskedFor ok ->
+        toast (if ok then "Looking. Aisles show up as they're found." else "Couldn't ask. Check your connection.") model
+    | StartStoreSearch -> { model with StoreSearch = Some { Typed = ""; Searching = false; Found = None } }, Cmd.none
+    | StoreSearchChanged text ->
+        { model with StoreSearch = model.StoreSearch |> Option.map (fun s -> { s with Typed = text }) }, Cmd.none
+    | SearchStores ->
+        match model.StoreSearch with
+        | Some s when s.Typed.Trim() <> "" && not s.Searching ->
+            { model with StoreSearch = Some { s with Searching = true; Found = None } },
+            Cmd.OfPromise.either Db.findStores s.Typed (Some >> StoresFound) (fun err ->
+                console.error err
+                StoresFound None)
+        | _ -> model, Cmd.none
+    | StoresFound found ->
+        match model.StoreSearch, found with
+        // Cancelled, or gone to another page, before they came.
+        | None, _ -> model, Cmd.none
+        | Some s, Some stores -> { model with StoreSearch = Some { s with Searching = false; Found = Some stores } }, Cmd.none
+        | Some s, None ->
+            toast "Couldn't look for stores. Check your connection." { model with StoreSearch = Some { s with Searching = false } }
+    | CancelStoreSearch -> { model with StoreSearch = None }, forgetTyping
+    | PickStore store ->
+        match currentPantry model with
+        | Some pantry ->
+            { model with
+                StoreSearch = None
+                Pantries =
+                    model.Pantries
+                    |> List.map (fun p ->
+                        if p.id = pantry.id then
+                            { p with walmart_store = store.Id; walmart_address = store.Address }
+                        else
+                            p) },
+            Cmd.batch [ fireAndForget (Db.setHomeStore pantry.id store); forgetTyping ]
+        | None -> model, Cmd.none
     | SharePantryCode ->
         match model.Pantry with
         | None -> model, Cmd.none
@@ -2015,7 +2135,9 @@ let private privacyPage dispatch =
           Html.p
               "The recipes, menus and lists you create are stored on Plaintext Pantry's server so they can sync between your devices. They are also kept locally on each device you sign in from. Your content is not sent to third-party providers, and it is not used for anything other than serving it back to you."
           Html.p
-              "There is one exception. When you add a product link to your shopping list, Plaintext Pantry's server opens that link to read the product's name and price. The shop sees a request from the server for that page; it is not told who you are. For an Amazon or Walmart link, the server may instead ask a product data service (Canopy or SerpApi), sending it only the shop's ID for the product."
+              "There are two exceptions. When you add a product link to your shopping list, Plaintext Pantry's server opens that link to read the product's name and price. The shop sees a request from the server for that page; it is not told who you are. For an Amazon or Walmart link, the server may instead ask a product data service (Canopy or SerpApi), sending it only the shop's ID for the product."
+          Html.p
+              "If your pantry has a home Walmart, the names of the items on its grocery list, and of a recipe's ingredients when you look up their aisles, are sent to SerpApi, with the store's number, to find out which aisle each is in. Nothing about you or your pantry goes with them. Without a home Walmart, nothing is sent."
           Html.p
               "If you connect an AI assistant through the MCP server, that assistant can read and change your recipes and lists on your behalf. What the assistant does with them is governed by its own provider's policy; you can revoke its access at any time."
           Html.p
@@ -2667,6 +2789,68 @@ let private tagsTab (model: Model) (recipeId: string) dispatch =
               [ prop.className "mt-3 text-sm text-gray-500"
                 prop.text "Tap a tag to put it on this recipe. Long press one to rename it." ] ]
 
+let private aisleBadge (isDone: bool) (aisle: string) =
+    Html.span
+        [ prop.className (
+              "shrink-0 bg-gray-100 px-1.5 py-0.5 text-sm tabular-nums "
+              + (if isDone then "text-gray-300" else "text-gray-600")
+          )
+          prop.title $"Aisle {aisle}"
+          prop.ariaLabel $"Aisle {aisle}"
+          prop.text aisle ]
+
+/// Under a recipe's steps, for a pantry with a home Walmart: each ingredient's
+/// aisle, or that it has none, or that nobody has looked; and a button to look
+/// for the ones without.
+let private recipeAisles (model: Model) (body: string) dispatch =
+    match currentPantry model with
+    | Some pantry when pantry.walmart_store <> "" ->
+        let aisles = homeAisles model
+
+        let ingredients =
+            Cooklang.ingredients (Cooklang.parse body).Recipe
+            |> List.map (fun i -> i.Name)
+            |> List.filter (fun name -> Shared.Aisle.key name <> "")
+            |> List.distinctBy Shared.Aisle.key
+            |> List.map (fun name -> name, aisles |> Map.tryFind (Shared.Aisle.key name))
+
+        let missing =
+            ingredients |> List.filter (fun (_, aisle) -> Option.defaultValue "" aisle = "") |> List.map fst
+
+        if ingredients.IsEmpty then
+            Html.none
+        else
+            Html.section
+                [ prop.className "mt-6 max-w-sm"
+                  prop.children
+                      [ Html.div
+                            [ prop.className "mb-1 flex items-center justify-between gap-3"
+                              prop.children
+                                  [ Html.h3 [ prop.className "font-semibold"; prop.text "Aisles" ]
+                                    if not missing.IsEmpty then
+                                        Html.button
+                                            [ prop.type' "button"
+                                              prop.className "border border-gray-300 px-3 py-1 text-sm text-gray-700 hover:bg-gray-50"
+                                              prop.text (
+                                                  if ingredients |> List.forall (snd >> Option.isNone) then
+                                                      "Look up aisles"
+                                                  else
+                                                      "Retry missing"
+                                              )
+                                              prop.onClick (fun _ -> dispatch (LookUpAisles(pantry.id, missing))) ] ] ]
+                        Html.ul
+                            [ for name, aisle in ingredients ->
+                                  Html.li
+                                      [ prop.key name
+                                        prop.className "flex items-center justify-between gap-3 py-0.5"
+                                        prop.children
+                                            [ Html.span [ prop.className "min-w-0 truncate"; prop.text name ]
+                                              match aisle with
+                                              | None -> Html.span [ prop.className "shrink-0 text-sm text-gray-400"; prop.text "not looked up" ]
+                                              | Some "" -> Html.span [ prop.className "shrink-0 text-sm text-gray-400"; prop.text "no aisle found" ]
+                                              | Some aisle -> aisleBadge false aisle ] ] ] ] ]
+    | _ -> Html.none
+
 let private detailPage (model: Model) (id: string) (known: CooklangEditor.KnownNames) dispatch =
     match findRecipe id model.Recipes, model.Edit with
     | Some _, Some edit ->
@@ -2719,7 +2903,7 @@ let private detailPage (model: Model) (id: string) (known: CooklangEditor.KnownN
                               "min-h-0 flex-1 overflow-y-auto"
                               + if model.DetailTab = RecipeTab then "" else " hidden"
                           )
-                          prop.children [ stepsView edit.Body ] ]
+                          prop.children [ stepsView edit.Body; recipeAisles model edit.Body dispatch ] ]
                     // On desktop the form is in normal flow, so flex-1 is inert
                     // and the editor falls back to its own min-height.
                     Html.div
@@ -2771,6 +2955,29 @@ let private newItemRow (text: string) dispatch =
 let private createdAge (createdAt: string) =
     "Created: " + Shared.Created.age DateTime.Now ((DateTime.Parse createdAt).ToLocalTime())
 
+/// An aisle's heading, over the items in it. The box is for being done with
+/// the aisle: it crosses the heading out and shuts it, and checks nothing
+/// off. A tap anywhere else only shuts or opens it.
+let private aisleHeading (name: string) (itemIds: string list) (folded: bool) (crossed: bool) dispatch =
+    Html.div
+        [ prop.className "flex items-center gap-2 border-b border-gray-200 py-1"
+          prop.children
+              [ Html.input
+                    [ prop.type' "checkbox"
+                      prop.ariaLabel $"Done with {name}"
+                      prop.isChecked crossed
+                      prop.onChange (fun (on: bool) -> dispatch (CrossAisle(itemIds, on))) ]
+                Html.button
+                    [ prop.type' "button"
+                      prop.className "flex min-w-0 flex-1 items-center justify-between text-left text-sm font-semibold"
+                      prop.ariaExpanded (not folded)
+                      prop.onClick (fun _ -> dispatch (FoldAisle(itemIds, not folded)))
+                      prop.children
+                          [ Html.span
+                                [ prop.className (if crossed then "text-gray-400 line-through" else "text-gray-600")
+                                  prop.text $"{name} ({itemIds.Length})" ]
+                            Html.span [ prop.className "px-1 text-gray-400"; prop.ariaHidden true; prop.text (if folded then "▸" else "▾") ] ] ] ] ]
+
 /// How a grocery row is behaving: the usual (tap checks, long press
 /// edits, swipe left shows its option), or picking rows for a group, when a
 /// tap picks it instead and nothing else does anything.
@@ -2786,6 +2993,9 @@ type private RowMode =
 /// the text and left out of it: editing changes the item, never where it came
 /// from. On a phone it drops to a second line of its own instead.
 ///
+/// `aisle` is where the home store keeps it, at the right edge; "" for nowhere
+/// known.
+///
 /// `grouped` is what a group stands for: the items merged into it, each as
 /// its text and the recipes it came from, drawn as a small tree under it. A
 /// group swipes to "Ungroup" rather than "Group", and can't itself be picked.
@@ -2793,6 +3003,7 @@ let private itemRow
     (id: string)
     (text: string)
     (note: string)
+    (aisle: string)
     (isDone: bool)
     (editing: string option)
     (mode: RowMode)
@@ -2928,7 +3139,10 @@ let private itemRow
 
                                                     noteSpan
                                                         ("text-sm " + (if isDone then "text-gray-300" else "text-gray-400"))
-                                                        note ] ] ] ] ] ]
+                                                        note ] ]
+
+                                        if aisle <> "" then
+                                            aisleBadge isDone aisle ] ] ] ]
                 // What the group stands for, one line each, hung off a rule
                 // that drops from under the checkbox.
                 if isGroup then
@@ -3015,6 +3229,15 @@ let private groceriesPage (model: Model) dispatch =
 
     let todo, ``done`` = items |> List.partition (fun i -> i.``done`` = 0)
 
+    let aisles = homeAisles model
+
+    let aisleOf (item: ShoppingItem) =
+        aisles |> Map.tryFind (Shared.Aisle.key item.name) |> Option.defaultValue ""
+
+    // Nothing to group by until something has an aisle.
+    let canGroupByAisle = items |> List.exists (fun i -> aisleOf i <> "")
+    let byAisle = canGroupByAisle && model.AisleView.Grouped
+
     // Every recipe with the ingredients its Cooklang names, newest first: what
     // an item's "from Focaccia" is read off, freshly on every render, so
     // editing a recipe moves the labels with it. Who added the item is stored
@@ -3035,6 +3258,8 @@ let private groceriesPage (model: Model) dispatch =
             (Shared.Note.text
                 [ Shared.Note.addedBy (whoAdded model item.user_id)
                   Shared.Note.from (Shared.ShoppingItem.sources recipeIngredients item.name) ])
+            // The heading says it, when there are headings.
+            (if byAisle && item.``done`` = 0 then "" else aisleOf item)
             (item.``done`` <> 0)
             editing
             (match model.Grouping with
@@ -3075,10 +3300,41 @@ let private groceriesPage (model: Model) dispatch =
               Html.p
                   [ prop.className "mb-3 text-gray-500"
                     prop.text "Nothing on the list yet. Add ingredients from a recipe page, or type an item below." ]
+          if canGroupByAisle then
+              Html.label
+                  [ prop.className "mb-2 flex w-fit cursor-pointer select-none items-center gap-2 text-sm text-gray-500"
+                    prop.children
+                        [ Html.input
+                              [ prop.type' "checkbox"
+                                prop.isChecked byAisle
+                                prop.onChange (fun (_: bool) -> dispatch ToggleGroupByAisle) ]
+                          Html.span "Group by aisle" ] ]
+          if byAisle then
+              // In the order a walk through the store meets them, then
+              // whatever has no aisle.
+              for aisle, items in todo |> List.groupBy aisleOf |> List.sortBy (fst >> Shared.Aisle.order) do
+                  let ids = items |> List.map (fun i -> i.id)
+                  let all (set: Set<string>) = ids |> List.forall set.Contains
+                  let folded = all model.AisleView.Folded
+
+                  Html.section
+                      [ prop.key ("aisle " + aisle)
+                        prop.className "mb-2"
+                        prop.children
+                            [ aisleHeading
+                                  (if aisle = "" then "No aisle" else $"Aisle {aisle}")
+                                  ids
+                                  folded
+                                  (all model.AisleView.Crossed)
+                                  dispatch
+                              if not folded then
+                                  Html.ul [ prop.className "flex flex-col gap-1"; prop.children (List.map row items) ] ] ]
           Html.ul
-              [ prop.className "flex flex-col gap-1"
+              [ prop.key "list"
+                prop.className "flex flex-col gap-1"
                 prop.children
-                    [ yield! List.map row todo
+                    [ if not byAisle then
+                          yield! List.map row todo
                       newItemRow model.NewItem dispatch ] ]
           // Sides noted on the current menu, checkable here like the items
           // above. They live with the menu and are archived with it.
@@ -3659,6 +3915,80 @@ let private memberRow (entry: PantryMember) (isOwner: bool) (isMe: bool) (canMan
 /// lets someone else in, and everyone who is in it or has asked to be.
 /// Renaming and letting people in belong to the owner; a member sees the same
 /// page without those.
+/// The pantry's home Walmart: what the aisles on the grocery list are of.
+let private homeStore (model: Model) (pantry: Db.Pantry) (owner: bool) dispatch =
+    let button (kind: string) (text: string) (msg: Msg option) =
+        Html.button
+            [ prop.type' kind
+              prop.className "border border-gray-300 px-3 py-1 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+              prop.text text
+              match msg with
+              | Some msg -> prop.onClick (fun _ -> dispatch msg)
+              | None -> () ]
+
+    Html.div
+        [ prop.className "flex flex-col gap-2"
+          prop.children
+              [ Html.h3 [ prop.className "text-sm font-semibold text-gray-500"; prop.text "Home Walmart" ]
+                match model.StoreSearch with
+                | Some search when owner ->
+                    Html.form
+                        [ prop.className "flex items-center gap-2"
+                          prop.onSubmit (fun e ->
+                              e.preventDefault ()
+                              dispatch SearchStores)
+                          prop.children
+                              [ Html.input
+                                    [ prop.className "min-w-0 flex-1 rounded border border-gray-300 px-2 py-1"
+                                      prop.type' "text"
+                                      prop.placeholder "ZIP code, or city and state"
+                                      prop.ariaLabel "ZIP code, or city and state"
+                                      prop.autoComplete "off"
+                                      prop.autoFocus true
+                                      prop.value search.Typed
+                                      prop.onChange (StoreSearchChanged >> dispatch) ]
+                                button "submit" (if search.Searching then "Looking…" else "Find") None
+                                button "button" "Cancel" (Some CancelStoreSearch) ] ]
+
+                    match search.Found with
+                    | None -> Html.none
+                    | Some [] -> Html.p [ prop.className "text-sm text-gray-500"; prop.text "No Walmart found there." ]
+                    | Some stores ->
+                        Html.ul
+                            [ prop.className "flex flex-col"
+                              prop.children
+                                  [ for store in stores ->
+                                        Html.li
+                                            [ prop.key store.Id
+                                              prop.children
+                                                  [ Html.button
+                                                        [ prop.type' "button"
+                                                          prop.className "w-full border-b border-gray-200 py-2 text-left hover:bg-gray-50"
+                                                          prop.text store.Address
+                                                          prop.onClick (fun _ -> dispatch (PickStore store)) ] ] ] ] ]
+                | _ ->
+                    if pantry.walmart_store <> "" then
+                        Html.p pantry.walmart_address
+
+                    Html.p
+                        [ prop.className "max-w-sm text-sm text-gray-500"
+                          prop.text (
+                              if pantry.walmart_store <> "" then
+                                  "Groceries show the aisle this store keeps them in, when it says."
+                              elif owner then
+                                  "Pick the one you shop at, and groceries will show which aisle they are in."
+                              else
+                                  "The owner can pick one, and groceries will show which aisle they are in."
+                          ) ]
+
+                    if owner then
+                        Html.div
+                            [ prop.className "flex gap-2"
+                              prop.children
+                                  [ button "button" (if pantry.walmart_store = "" then "Pick a Walmart" else "Change") (Some StartStoreSearch)
+                                    if pantry.walmart_store <> "" then
+                                        button "button" "Remove" (Some(PickStore { Id = ""; Address = "" })) ] ] ] ]
+
 let private settingsPage (model: Model) dispatch =
     let owner = ownsCurrent model
     let section = "text-sm font-semibold text-gray-500"
@@ -3705,6 +4035,7 @@ let private settingsPage (model: Model) dispatch =
                                     Html.p
                                         [ prop.className "text-sm text-gray-500"
                                           prop.text "Its owner looks after the name and who is in it. Everything inside it is yours to change." ] ] ]
+                    homeStore model pantry owner dispatch
                     Html.div
                         [ prop.className "flex flex-col gap-2"
                           prop.children

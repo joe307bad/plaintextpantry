@@ -43,6 +43,9 @@ streams:
   purchases:
     auto_subscribe: true
     query: SELECT * FROM purchases WHERE pantry_id IN (SELECT pantry_id FROM pantry_members WHERE user_id = auth.user_id() AND status = 'approved')
+  aisles:
+    auto_subscribe: true
+    query: SELECT * FROM aisles WHERE pantry_id IN (SELECT pantry_id FROM pantry_members WHERE user_id = auth.user_id() AND status = 'approved')
   menus:
     auto_subscribe: true
     query: SELECT * FROM menus WHERE pantry_id IN (SELECT pantry_id FROM pantry_members WHERE user_id = auth.user_id() AND status = 'approved')

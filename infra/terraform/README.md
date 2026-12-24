@@ -120,6 +120,10 @@ that user directly (`DEV_AUTO_LOGIN`), so `/login` is still there to work on.
    what has been spent: `SELECT service, count(*) FROM service_lookups WHERE
    at > now() - interval '31 days' GROUP BY 1`.
 
+   The SerpApi key is also what finds the aisles of a pantry's groceries, two
+   requests for each, remembered for 60 days. That stops at 150 of the 200, and
+   40 an hour, so prices can still be looked up.
+
 Commit the `.terraform.lock.hcl` files (already present) so CI and local
 runs use the same provider builds.
 

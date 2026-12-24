@@ -14,7 +14,7 @@
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
-import { rows, user } from './fixtures.js';
+import { rows, stores, user } from './fixtures.js';
 
 const PORT = Number(process.env.PORT ?? 8080);
 const WEB = process.env.WEB ?? new URL('../web', import.meta.url).pathname;
@@ -173,6 +173,15 @@ const server = createServer(async (req, res) => {
         await readBody(req);
         return json(res, 200, {});
       }
+
+      case '/api/aisles':
+        await readBody(req);
+        res.writeHead(204).end();
+        return;
+
+      // The home-Walmart picker: these two, for any ZIP code but 00000.
+      case '/api/walmart/stores':
+        return json(res, 200, new URL(req.url, 'http://x').searchParams.get('q') === '00000' ? [] : stores);
 
       // Usage counters. Answered rather than falling through to the SPA so a
       // screenshot run doesn't look like a page view to whoever reads them -

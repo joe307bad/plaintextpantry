@@ -213,3 +213,22 @@ CREATE TABLE IF NOT EXISTS service_lookups (
     status      integer
 );
 CREATE INDEX IF NOT EXISTS service_lookups_service_at ON service_lookups (service, at);
+
+-- The Walmart the pantry shops at: its number, and its address to show.
+ALTER TABLE pantries ADD COLUMN IF NOT EXISTS walmart_store   text NOT NULL DEFAULT '';
+ALTER TABLE pantries ADD COLUMN IF NOT EXISTS walmart_address text NOT NULL DEFAULT '';
+
+-- Where a pantry's home Walmart keeps each grocery, by its name in lower case:
+-- the aisle ('' when the store doesn't say) and the product that was gone by.
+-- Written by the server alone (Server/Aisles.fs), and synced like the rest.
+CREATE TABLE IF NOT EXISTS aisles (
+    id            uuid PRIMARY KEY,
+    pantry_id     uuid NOT NULL,
+    store_id      text NOT NULL,
+    item          text NOT NULL,
+    aisle         text NOT NULL,
+    product       text NOT NULL,
+    looked_up_at  timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (pantry_id, store_id, item)
+);
+CREATE INDEX IF NOT EXISTS aisles_store_item ON aisles (store_id, item);
