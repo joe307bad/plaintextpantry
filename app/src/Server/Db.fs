@@ -476,6 +476,85 @@ let cacheProduct (connectionString: string) (shop: string) (product: string) (na
         ()
     }
 
+/// Asks leave to spend one request of a lookup service, and writes it down as
+/// spent before it is made: a request that fails, or a server that dies half
+/// way through one, still counts. `Error` says why not:
+///
+///   - `limit` have been made in the last 31 days. Rolling, so it holds over
+///     the service's own billing month whichever day that turns over;
+///   - this product was asked about twice in the last day, so whatever is
+///     wrong with it, asking again won't help;
+///   - the service said it was out of quota (a day's pause) or didn't like the
+///     key (an hour's).
+///
+/// One at a time per service, by an advisory lock, so two requests can't both
+/// be the last one allowed.
+let claimLookup (connectionString: string) (service: string) (limit: int) (shop: string) (product: string) : Task<Result<int64, string>> =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+        use! tx = conn.BeginTransactionAsync()
+
+        use lock' = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext('service_lookups ' || @v))", conn, tx)
+        param lock' "v" (Some service)
+        let! _ = lock'.ExecuteNonQueryAsync()
+
+        use count =
+            new NpgsqlCommand(
+                "SELECT count(*), "
+                + "count(*) FILTER (WHERE shop = @s AND product = @i AND at > now() - interval '1 day'), "
+                + "count(*) FILTER (WHERE (status IN (402, 429) AND at > now() - interval '1 day') "
+                + "OR (status IN (401, 403) AND at > now() - interval '1 hour')) "
+                + "FROM service_lookups WHERE service = @v AND at > now() - interval '31 days'",
+                conn,
+                tx
+            )
+
+        param count "v" (Some service)
+        param count "s" (Some shop)
+        param count "i" (Some product)
+
+        let! spent, onThis, refusals =
+            task {
+                use! reader = count.ExecuteReaderAsync()
+                let! _ = reader.ReadAsync()
+                return reader.GetInt64 0, reader.GetInt64 1, reader.GetInt64 2
+            }
+
+        if spent >= int64 limit then
+            return Error $"{spent} requests in 31 days, of {limit} allowed"
+        elif refusals > 0L then
+            return Error "paused: it refused us lately"
+        elif onThis >= 2L then
+            return Error "asked twice about this product today"
+        else
+            use insert =
+                new NpgsqlCommand(
+                    "INSERT INTO service_lookups (service, shop, product) VALUES (@v, @s, @i) RETURNING id",
+                    conn,
+                    tx
+                )
+
+            param insert "v" (Some service)
+            param insert "s" (Some shop)
+            param insert "i" (Some product)
+            let! id = insert.ExecuteScalarAsync()
+            do! tx.CommitAsync()
+            return Ok(id :?> int64)
+    }
+
+/// How a claimed request was answered, for the next `claimLookup` to go by.
+let settleLookup (connectionString: string) (id: int64) (status: int) : Task =
+    task {
+        use conn = new NpgsqlConnection(connectionString)
+        do! conn.OpenAsync()
+        use cmd = new NpgsqlCommand("UPDATE service_lookups SET status = @t WHERE id = @id", conn)
+        cmd.Parameters.AddWithValue("t", status) |> ignore
+        cmd.Parameters.AddWithValue("id", id) |> ignore
+        let! _ = cmd.ExecuteNonQueryAsync()
+        ()
+    }
+
 /// Writes down what a link turned out to be. A name already there stays - it
 /// is one somebody typed, or one looked up before - and a price is only
 /// replaced by another price.

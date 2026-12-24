@@ -53,13 +53,61 @@ let private counted (ops: CrudOp list) =
     |> List.countBy (fun op -> op.Table, action op)
     |> List.map (fun ((table, action), count) -> table, action, count)
 
+let private remembered (p: Db.CachedProduct) : Product.Product =
+    { Name = Some p.Name; Price = p.Price; Currency = p.Currency }
+
+/// Paid lookups go one at a time, so the same product pasted twice at once is
+/// found in the cache by the second.
+let private paying = new System.Threading.SemaphoreSlim(1)
+
+/// A product from the service that knows its shop, if that can be afforded.
+/// Anything learned about it in the last day is used instead - including that
+/// it had no price - whoever is asking; `Db.claimLookup` guards the rest.
+let private buy (config: Config) (id: Product.ProductId) : System.Threading.Tasks.Task<Product.Product option> =
+    task {
+        let cs = config.ConnectionString
+        let shop, product = Product.key id
+
+        let service, key, limit =
+            match id with
+            | Product.Amazon _ -> "canopy", config.CanopyApiKey, config.CanopyLimit
+            | Product.Walmart _ -> "serpapi", config.SerpApiKey, config.SerpApiLimit
+
+        if key = "" then
+            return None
+        else
+            do! paying.WaitAsync()
+
+            try
+                match! Db.cachedProduct cs shop product with
+                | Some p when p.Age < TimeSpan.FromHours 24. -> return Some(remembered p)
+                | _ ->
+                    match! Db.claimLookup cs service limit shop product with
+                    | Error reason ->
+                        eprintfn "product: not asking %s about %s %s: %s" service shop product reason
+                        return None
+                    | Ok claim ->
+                        let! found, status = Product.lookUpService config.CanopyApiKey config.SerpApiKey id
+                        do! Db.settleLookup cs claim status
+
+                        match found with
+                        | Some { Name = Some name; Price = price; Currency = currency } ->
+                            do! Db.cacheProduct cs shop product name price currency
+                        | _ -> ()
+
+                        return found
+            finally
+                paying.Release() |> ignore
+    }
+
 /// What a link is a link to. Amazon and Walmart products are remembered, by
 /// id, so the same one pasted twice - by anybody, however the link is dressed up - is
 /// looked up once a day; "Look up" on the page (`again`) is somebody wanting a
-/// newer price, and settles only for one from the last few minutes.
+/// newer price, and tries the shop's own page again for one, but never pays
+/// twice in a day for it.
 ///
 /// The page itself comes first, being free. When the shop won't show it, a
-/// service that sells lookups is asked if there is a key for one; failing
+/// service that sells lookups is asked, within limits (`buy`); failing
 /// everything an old price beats none, and a name off the link beats nothing.
 let private product (config: Config) (again: bool) (url: string) =
     task {
@@ -71,9 +119,6 @@ let private product (config: Config) (again: bool) (url: string) =
                 | Some id -> return! Product.key id ||> Db.cachedProduct cs
                 | None -> return None
             }
-
-        let remembered (p: Db.CachedProduct) : Product.Product =
-            { Name = Some p.Name; Price = p.Price; Currency = p.Currency }
 
         let maxAge = if again then TimeSpan.FromMinutes 10. else TimeSpan.FromHours 24.
         let isFresh (p: Db.CachedProduct) = p.Price.IsSome && p.Age < maxAge
@@ -93,11 +138,12 @@ let private product (config: Config) (again: bool) (url: string) =
                     match page, cached, id with
                     | Some p, _, _ -> return Some p
                     | None, Some p, _ when isFresh p -> return None
-                    | None, _, Some id -> return! Product.lookUpService config.CanopyApiKey config.SerpApiKey id
+                    | None, _, Some id -> return! buy config id
                     | _ -> return None
                 }
 
-            match found, id with
+            // `buy` has remembered its own.
+            match page, id with
             | Some { Name = Some name; Price = price; Currency = currency }, Some id ->
                 let shop, product = Product.key id
                 do! Db.cacheProduct cs shop product name price currency

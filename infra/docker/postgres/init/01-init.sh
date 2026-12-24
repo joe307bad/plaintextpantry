@@ -112,6 +112,19 @@ CREATE TABLE shop_products (
     PRIMARY KEY (shop, product)
 );
 
+-- Every request made of a lookup service that charges for them, which is what
+-- the limits on them are counted from (Server/Db.claimLookup). Never synced.
+CREATE TABLE service_lookups (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    service     text NOT NULL,
+    shop        text NOT NULL,
+    product     text NOT NULL,
+    at          timestamptz NOT NULL DEFAULT now(),
+    -- The HTTP status answered; 0 for no answer, NULL until there is one.
+    status      integer
+);
+CREATE INDEX service_lookups_service_at ON service_lookups (service, at);
+
 -- A menu is a grocery list's twin for recipes: a name, plus one
 -- menu_recipes row per recipe added (the same recipe may be added twice).
 -- No foreign keys, like the rest of the schema: rows arrive from the sync

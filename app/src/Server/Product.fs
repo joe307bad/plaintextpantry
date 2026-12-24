@@ -398,9 +398,9 @@ let private readPage (response: HttpResponseMessage) (cancel: CancellationToken)
 /// How many pages are open at once, across everybody.
 let private turns = new SemaphoreSlim(4)
 
-/// One GET, in turn: where it ended up after redirects, and the body if it
-/// was a success. `None` when nothing answered. Never throws.
-let private get (url: string) (headers: (string * string) list) : Task<(Uri * string option) option> =
+/// One GET, in turn: where it ended up after redirects, the status, and the
+/// body if it was a success. `None` when nothing answered. Never throws.
+let private get (url: string) (headers: (string * string) list) : Task<(Uri * int * string option) option> =
     task {
         do! turns.WaitAsync()
 
@@ -420,10 +420,10 @@ let private get (url: string) (headers: (string * string) list) : Task<(Uri * st
 
                     if response.IsSuccessStatusCode then
                         let! body = readPage response timeout.Token
-                        return Some(landed, Some body)
+                        return Some(landed, int response.StatusCode, Some body)
                     else
                         eprintfn "product: %s answered %d" landed.Host (int response.StatusCode)
-                        return Some(landed, None)
+                        return Some(landed, int response.StatusCode, None)
                 | _ -> return None
             with e ->
                 eprintfn "product: lookup failed: %s" e.Message
@@ -439,8 +439,8 @@ let lookUp (url: string) : Task<Product option * string> =
     task {
         match! get url [] with
         | None -> return None, url
-        | Some(landed, None) -> return None, landed.AbsoluteUri
-        | Some(landed, Some html) ->
+        | Some(landed, _, None) -> return None, landed.AbsoluteUri
+        | Some(landed, _, Some html) ->
             let product = read landed.Host html
 
             if product.Name.IsNone && product.Price.IsNone then
@@ -454,7 +454,10 @@ let lookUp (url: string) : Task<Product option * string> =
 /// servers away: Amazon does it to the big clouds, this one's included, and
 /// Walmart to everybody. Canopy (canopyapi.co) knows Amazon, SerpApi
 /// (serpapi.com) Walmart. All either is told is the product's id.
-let lookUpService (canopyKey: string) (serpApiKey: string) (id: ProductId) : Task<Product option> =
+///
+/// Every call may cost money: only ever make one that `Db.claimLookup` has
+/// allowed. Also returns the status answered, 0 for no answer at all.
+let lookUpService (canopyKey: string) (serpApiKey: string) (id: ProductId) : Task<Product option * int> =
     task {
         let request =
             match id with
@@ -473,12 +476,13 @@ let lookUpService (canopyKey: string) (serpApiKey: string) (id: ProductId) : Tas
             | _ -> None
 
         match request with
-        | None -> return None
+        | None -> return None, 0
         | Some(url, headers, read) ->
             match! get url headers with
-            | Some(_, Some json) ->
+            | Some(_, status, Some json) ->
                 let product = read json
                 if product.IsNone then eprintfn "product: the service had nothing on %A" id
-                return product
-            | _ -> return None
+                return product, status
+            | Some(_, status, None) -> return None, status
+            | None -> return None, 0
     }

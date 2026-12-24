@@ -119,15 +119,8 @@ docker compose exec -T web wget -qO- http://keycloak:8080/realms/plaintextpantry
 docker compose exec -T web wget -qO- http://powersync:8080/probes/liveness >/dev/null \
   && echo "powersync: ok"
 
-# One real lookup from this address (it spends one request). Said, not
-# enforced: a service having a bad day is no reason to fail a deploy.
-if [ -n "$CANOPY_API_KEY" ]; then
-  if printf 'API-KEY: %s\n' "$CANOPY_API_KEY" \
-    | curl -s -m 25 -H @- 'https://rest.canopyapi.co/api/amazon/product?asin=B00004OCNS&domain=US' \
-    | grep -q '"title"'; then echo "amazon lookup: ok"; else echo "amazon lookup: FAILED"; fi
-else
-  echo "amazon lookup: no key"
-fi
+# Said, not tried: every try is a request paid for.
+[ -n "$CANOPY_API_KEY" ] && echo "amazon lookup: key set" || echo "amazon lookup: no key"
 [ -n "$SERPAPI_API_KEY" ] && echo "walmart lookup: key set" || echo "walmart lookup: no key"
 
 echo "==> prune old images"

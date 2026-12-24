@@ -113,7 +113,12 @@ that user directly (`DEV_AUTO_LOGIN`), so `/login` is still there to work on.
    ```
 
    Without one, a link its shop won't show the server is priced by hand. Each
-   product is looked up at most once a day unless somebody asks again.
+   product is paid for at most once a day (twice if the first try fails), and
+   no more than 80 Canopy and 200 SerpApi requests are made in any 31 days,
+   under their free plans' 100 and 250 a month. `CANOPY_LIMIT` and
+   `SERPAPI_LIMIT` in the server's environment change that; 0 is off. To see
+   what has been spent: `SELECT service, count(*) FROM service_lookups WHERE
+   at > now() - interval '31 days' GROUP BY 1`.
 
 Commit the `.terraform.lock.hcl` files (already present) so CI and local
 runs use the same provider builds.

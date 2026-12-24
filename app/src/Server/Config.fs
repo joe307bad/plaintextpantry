@@ -44,6 +44,10 @@ type Config =
       /// off: see Product.lookUpService.
       CanopyApiKey: string
       SerpApiKey: string
+      /// The most requests to make of each in any 31 days, kept under what
+      /// their free plans allow a month (100 and 250). 0 is off.
+      CanopyLimit: int
+      SerpApiLimit: int
       /// Local dev only (set by dev.sh): "user:password" of a Keycloak
       /// account that the login button signs in directly, so the /login page
       /// can be worked on without ever seeing Keycloak's. Never set in prod.
@@ -95,6 +99,8 @@ let load () =
       O11yEnv = env "O11Y_ENV" "dev"
       CanopyApiKey = env "CANOPY_API_KEY" ""
       SerpApiKey = env "SERPAPI_API_KEY" ""
+      CanopyLimit = int (env "CANOPY_LIMIT" "80")
+      SerpApiLimit = int (env "SERPAPI_LIMIT" "200")
       DevAutoLogin =
         match (env "DEV_AUTO_LOGIN" "").Split(':', 2) with
         | [| user; password |] -> Some(user, password)
